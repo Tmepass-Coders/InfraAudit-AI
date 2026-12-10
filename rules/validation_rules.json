@@ -42,6 +42,22 @@
       "severity_default": "Advisory"
     },
     {
+      "rule_id": "CORE-006",
+      "tier": "Core",
+      "name": "Cross-Document Chainage Consistency",
+      "enabled": true,
+      "tolerance_m": 5.0,
+      "severity_default": "Major",
+      "severity_critical_threshold_m": 50.0
+    },
+    {
+      "rule_id": "CORE-007",
+      "tier": "Core",
+      "name": "Cross-Document Structure Type Consistency",
+      "enabled": true,
+      "severity_default": "Major"
+    },
+    {
       "rule_id": "NEXT-001",
       "tier": "Next",
       "name": "BOQ Line Item Arithmetic (Quantity x Rate = Amount)",

@@ -113,3 +113,23 @@ class FindingOut(BaseModel):
 class FindingReviewPatch(BaseModel):
     review_status: ReviewStatus
     officer_note: str = ""
+
+
+class BOQItemOut(BaseModel):
+    id: int
+    project_id: int
+    document_id: int
+    document_name: str
+    sheet_name: str
+    row_number: int
+    item_code: Optional[str] = None
+    description: str
+    unit: Optional[str] = None
+    quantity: Optional[float] = None
+    rate: Optional[float] = None
+    stated_amount: Optional[float] = None
+    computed_amount: Optional[float] = None
+    is_total_row: bool = False
+    cell_ref: str
+    arithmetic_mismatch: bool = False
+    source_snippet: str

@@ -19,11 +19,11 @@ from .normalizer import (
 STRUCTURE_ID_RE = re.compile(r"\b([A-Z]{2,5}[-_/]?\d{1,4})\b")
 REVISION_RE = re.compile(r"\b(?:rev(?:ision)?\.?\s*[:\-]?\s*(R\d+|[A-Z]\d+|\d+))\b", re.IGNORECASE)
 SPAN_INLINE_RE = re.compile(
-    r"(?:span(?:\s+arrangement)?|clear\s+span)\s*[:\-]?\s*((?:\d+\s*[xX×]\s*)?\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|meters?|metres?))",
+    r"(?:span(?:\s+arrangement)?|clear\s+span)\s*[:\-=]?\s*((?:\d+\s*[xX×]\s*)?\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|meters?|metres?))",
     re.IGNORECASE,
 )
 WIDTH_INLINE_RE = re.compile(
-    r"(?:carriageway\s+width|overall\s+width|deck\s+width|roadway\s+width|width)\s*[:\-]?\s*(\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|meters?|metres?))",
+    r"(?:carriageway\s+width|overall\s+width|deck\s+width|roadway\s+width|width)\s*[:\-=]?\s*(\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|meters?|metres?))",
     re.IGNORECASE,
 )
 CHAINAGE_MENTION_RE = re.compile(
@@ -178,12 +178,16 @@ def _extract_from_text_lines(
             if not (ch_m_match or st_match):
                 continue
 
-            # Gather up to 4 lines until next distinct chainage/structure anchor
+            # Gather up to 4 lines until a different chainage anchor begins
+            anchor_ch_m, _ = normalize_chainage(ch_m_match.group(1)) if ch_m_match else (None, None)
             window_lines = [line]
             for nxt in range(idx + 1, min(idx + 5, len(lines))):
                 nxt_text = lines[nxt].text
-                if CHAINAGE_MENTION_RE.search(nxt_text) and nxt_text != line.text:
-                    break
+                nxt_ch_match = CHAINAGE_MENTION_RE.search(nxt_text)
+                if nxt_ch_match:
+                    nxt_ch_m, _ = normalize_chainage(nxt_ch_match.group(1))
+                    if anchor_ch_m is not None and nxt_ch_m is not None and abs(nxt_ch_m - anchor_ch_m) > 1.0:
+                        break
                 window_lines.append(lines[nxt])
             window_text = " | ".join(l.text for l in window_lines)
 

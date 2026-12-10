@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  ExternalLink,
   FileSpreadsheet,
   FileText,
   FolderPlus,
@@ -13,22 +14,28 @@ import {
   RefreshCw,
   SearchCheck,
   ShieldAlert,
+  Sparkles,
+  Trash2,
   Upload,
 } from "lucide-react";
 import {
   apiFetch,
+  BOQItem,
   documentFileUrl,
   DocumentType,
   exportReportUrl,
   ExtractedFact,
   Finding,
+  HealthStatus,
+  pagePreviewUrl,
   Project,
   ProjectDocument,
   ReviewStatus,
+  RulesManifest,
   Severity,
 } from "@/lib/api";
 
-type TabId = "dashboard" | "upload" | "facts" | "findings";
+type TabId = "dashboard" | "upload" | "facts" | "findings" | "export";
 
 const SEVERITY_BADGE: Record<Severity, string> = {
   Critical: "bg-red-100 text-red-800 border-red-300",
@@ -50,8 +57,11 @@ export default function HomePage() {
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [documents, setDocuments] = useState<ProjectDocument[]>([]);
   const [facts, setFacts] = useState<ExtractedFact[]>([]);
+  const [boqItems, setBoqItems] = useState<BOQItem[]>([]);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [rulesManifest, setRulesManifest] = useState<RulesManifest | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("dashboard");
 
   const [newProjName, setNewProjName] = useState("");
@@ -61,8 +71,15 @@ export default function HomePage() {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
 
   const [severityFilter, setSeverityFilter] = useState<string>("ALL");
+  const [categoryFilter, setCategoryFilter] = useState<string>("ALL");
+  const [reviewFilter, setReviewFilter] = useState<string>("ALL");
+  const [structureFilter, setStructureFilter] = useState<string>("");
+  const [uncertainOnly, setUncertainOnly] = useState(false);
+
   const [officerNoteDraft, setOfficerNoteDraft] = useState("");
   const [editingFact, setEditingFact] = useState<ExtractedFact | null>(null);
+  const [editStructureId, setEditStructureId] = useState("");
+  const [editStructureType, setEditStructureType] = useState("");
   const [editWidth, setEditWidth] = useState("");
   const [editSpan, setEditSpan] = useState("");
   const [editChainage, setEditChainage] = useState("");
@@ -71,13 +88,27 @@ export default function HomePage() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const loadSystemMeta = useCallback(async () => {
+    try {
+      const [h, r] = await Promise.all([
+        apiFetch<HealthStatus>("/api/health"),
+        apiFetch<RulesManifest>("/api/rules"),
+      ]);
+      setHealth(h);
+      setRulesManifest(r);
+    } catch {
+      // Handled by loadProjects error message
+    }
+  }, []);
+
   const loadProjects = useCallback(async () => {
     try {
       const list = await apiFetch<Project[]>("/api/projects");
       setProjects(list);
-      if (list.length > 0 && activeProjectId === null) {
-        setActiveProjectId(list[0].id);
-      }
+      setActiveProjectId((prev) => {
+        if (prev !== null && list.some((p) => p.id === prev)) return prev;
+        return list.length > 0 ? list[0].id : null;
+      });
     } catch (e) {
       setErrorMsg(
         e instanceof Error
@@ -85,17 +116,19 @@ export default function HomePage() {
           : "Backend unreachable"
       );
     }
-  }, [activeProjectId]);
+  }, []);
 
   const loadProjectDetails = useCallback(async (pid: number) => {
     try {
-      const [docs, fcts, fnds] = await Promise.all([
+      const [docs, fcts, boq, fnds] = await Promise.all([
         apiFetch<ProjectDocument[]>(`/api/projects/${pid}/documents`),
         apiFetch<ExtractedFact[]>(`/api/projects/${pid}/facts`),
+        apiFetch<BOQItem[]>(`/api/projects/${pid}/boq`),
         apiFetch<Finding[]>(`/api/projects/${pid}/findings`),
       ]);
       setDocuments(docs);
       setFacts(fcts);
+      setBoqItems(boq);
       setFindings(fnds);
       setSelectedFinding((prev) => {
         if (!fnds.length) return null;
@@ -111,12 +144,19 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
+    loadSystemMeta();
     loadProjects();
-  }, [loadProjects]);
+  }, [loadSystemMeta, loadProjects]);
 
   useEffect(() => {
     if (activeProjectId !== null) {
       loadProjectDetails(activeProjectId);
+    } else {
+      setDocuments([]);
+      setFacts([]);
+      setBoqItems([]);
+      setFindings([]);
+      setSelectedFinding(null);
     }
   }, [activeProjectId, loadProjectDetails]);
 
@@ -153,6 +193,63 @@ export default function HomePage() {
     }
   }
 
+  async function handleLoadDemo() {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<{
+        project_id: number;
+        documents_processed: number;
+        facts_extracted: number;
+        findings_generated: number;
+      }>("/api/demo/load", { method: "POST" });
+      await loadProjects();
+      setActiveProjectId(res.project_id);
+      await loadProjectDetails(res.project_id);
+      setActiveTab("findings");
+      setStatusMsg(
+        `Loaded synthetic demo: ${res.documents_processed} docs, ${res.facts_extracted} facts, ${res.findings_generated} findings.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to load demo");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteProject() {
+    if (!activeProjectId) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await apiFetch(`/api/projects/${activeProjectId}`, { method: "DELETE" });
+      await loadProjects();
+      setStatusMsg("Deleted project.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Delete failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteDocument(docId: number) {
+    if (!activeProjectId) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await apiFetch(`/api/projects/${activeProjectId}/documents/${docId}`, {
+        method: "DELETE",
+      });
+      await loadProjectDetails(activeProjectId);
+      await loadProjects();
+      setStatusMsg("Removed document.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Delete failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleUpload(e: React.FormEvent) {
     e.preventDefault();
     if (!activeProjectId || !uploadFile) return;
@@ -167,11 +264,12 @@ export default function HomePage() {
         `/api/projects/${activeProjectId}/documents`,
         { method: "POST", body: fd }
       );
+      const uploadedName = uploadFile.name;
       setUploadFile(null);
       setUploadRevision("");
       await loadProjectDetails(activeProjectId);
       await loadProjects();
-      setStatusMsg(`Uploaded ${uploadFile.name}.`);
+      setStatusMsg(`Uploaded ${uploadedName}.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Upload failed");
     } finally {
@@ -238,6 +336,8 @@ export default function HomePage() {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          structure_id: editStructureId || null,
+          structure_type: editStructureType || null,
           chainage_raw: editChainage || null,
           span_raw: editSpan || null,
           width_raw: editWidth || null,
@@ -258,9 +358,26 @@ export default function HomePage() {
     }
   }
 
-  const filteredFindings = findings.filter((f) =>
-    severityFilter === "ALL" ? true : f.severity === severityFilter
-  );
+  const categories = Array.from(new Set(findings.map((f) => f.category)));
+  const filteredFindings = findings.filter((f) => {
+    if (severityFilter !== "ALL" && f.severity !== severityFilter) return false;
+    if (categoryFilter !== "ALL" && f.category !== categoryFilter) return false;
+    if (reviewFilter !== "ALL" && f.review_status !== reviewFilter) return false;
+    if (
+      structureFilter.trim() &&
+      !`${f.structure_key ?? ""} ${f.chainage_display ?? ""} ${f.title}`
+        .toLowerCase()
+        .includes(structureFilter.trim().toLowerCase())
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const visibleFacts = uncertainOnly ? facts.filter((f) => f.uncertain) : facts;
+  const reviewedCount = findings.filter(
+    (f) => f.review_status !== "pending_review"
+  ).length;
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -283,7 +400,7 @@ export default function HomePage() {
             </p>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             {projects.length > 0 && (
               <select
                 className="bg-slate-800 border border-slate-600 rounded px-3 py-1.5 text-sm"
@@ -297,13 +414,21 @@ export default function HomePage() {
                 ))}
               </select>
             )}
+            <button
+              onClick={handleLoadDemo}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-500 text-white text-sm font-medium px-3 py-1.5 rounded disabled:opacity-50"
+            >
+              <Sparkles className="w-4 h-4" />
+              Load Synthetic Demo
+            </button>
             {activeProjectId && (
               <a
                 href={exportReportUrl(activeProjectId, "pdf")}
                 className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium px-3 py-1.5 rounded"
               >
                 <Download className="w-4 h-4" />
-                Export Audit PDF
+                Export PDF
               </a>
             )}
           </div>
@@ -312,15 +437,19 @@ export default function HomePage() {
 
       {/* Navigation Tabs */}
       <nav className="bg-white border-b border-slate-200 px-6">
-        <div className="max-w-7xl mx-auto flex gap-6 text-sm font-medium">
+        <div className="max-w-7xl mx-auto flex flex-wrap gap-6 text-sm font-medium">
           {[
             { id: "dashboard", label: "Project Dashboard" },
             { id: "upload", label: `Upload & Classify (${documents.length})` },
-            { id: "facts", label: `Extraction Review (${facts.length})` },
+            {
+              id: "facts",
+              label: `Extraction & BOQ (${facts.length + boqItems.length})`,
+            },
             {
               id: "findings",
               label: `Validation & Evidence (${findings.length})`,
             },
+            { id: "export", label: "Export & Rules" },
           ].map((t) => (
             <button
               key={t.id}
@@ -367,135 +496,193 @@ export default function HomePage() {
       <main className="max-w-7xl w-full mx-auto p-6 flex-1">
         {/* 1. DASHBOARD */}
         {activeTab === "dashboard" && (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
-              <h2 className="font-semibold text-[#0F2942] flex items-center gap-2 mb-4">
-                <FolderPlus className="w-4 h-4" /> Create DPR Project
-              </h2>
-              <form onSubmit={handleCreateProject} className="space-y-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Project Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g., NH-48 Four-Laning Package II"
-                    value={newProjName}
-                    onChange={(e) => setNewProjName(e.target.value)}
-                    className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
-                  />
+          <div className="space-y-6">
+            {health && (
+              <div className="bg-white rounded-lg border border-slate-200 px-4 py-3 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-4">
+                  <span>
+                    <strong className="text-slate-800">Backend:</strong>{" "}
+                    {health.status.toUpperCase()}
+                  </span>
+                  <span>
+                    <strong className="text-slate-800">Rules:</strong> v
+                    {health.rules_version}
+                  </span>
+                  <span>
+                    <strong className="text-slate-800">Local LLM:</strong>{" "}
+                    {health.ollama.available
+                      ? `Ollama (${health.ollama.model})`
+                      : "Deterministic-only (Ollama offline)"}
+                  </span>
+                  <span>
+                    <strong className="text-slate-800">OCR:</strong>{" "}
+                    {health.ocr.available ? "Ready" : "Digital PDF mode"}
+                  </span>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Highway / Corridor
-                  </label>
-                  <input
-                    type="text"
-                    value={newProjHighway}
-                    onChange={(e) => setNewProjHighway(e.target.value)}
-                    className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
-                  />
-                </div>
-                <button
-                  disabled={busy}
-                  className="w-full bg-[#0F2942] hover:bg-slate-800 text-white text-sm font-medium py-2 rounded disabled:opacity-50"
-                >
-                  Create Project
-                </button>
-              </form>
-            </div>
+                <span className="text-emerald-700 font-medium">
+                  Local execution • INR 0 API cost
+                </span>
+              </div>
+            )}
 
-            <div className="lg:col-span-2 bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
-              <div className="flex items-center justify-between mb-4">
-                <h2 className="font-semibold text-[#0F2942]">
-                  {activeProject
-                    ? `${activeProject.highway_code}: ${activeProject.name}`
-                    : "Select or create a project"}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+                <h2 className="font-semibold text-[#0F2942] flex items-center gap-2 mb-4">
+                  <FolderPlus className="w-4 h-4" /> Create DPR Project
                 </h2>
-                {activeProject && (
+                <form onSubmit={handleCreateProject} className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Project Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="e.g., NH-48 Four-Laning Package II"
+                      value={newProjName}
+                      onChange={(e) => setNewProjName(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Highway / Corridor
+                    </label>
+                    <input
+                      type="text"
+                      value={newProjHighway}
+                      onChange={(e) => setNewProjHighway(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
+                    />
+                  </div>
                   <button
-                    onClick={handleProcess}
-                    disabled={busy || documents.length === 0}
-                    className="inline-flex items-center gap-1.5 bg-teal-700 hover:bg-teal-600 text-white text-sm font-medium px-3 py-1.5 rounded disabled:opacity-40"
+                    disabled={busy}
+                    className="w-full bg-[#0F2942] hover:bg-slate-800 text-white text-sm font-medium py-2 rounded disabled:opacity-50"
                   >
-                    <Play className="w-4 h-4" />
-                    Run Extraction & Validation
+                    Create Project
                   </button>
-                )}
+                </form>
               </div>
 
-              {activeProject ? (
-                <div className="space-y-4">
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                    <div className="bg-slate-50 border border-slate-200 rounded p-3">
-                      <div className="text-xs text-slate-500">Documents</div>
-                      <div className="text-2xl font-bold text-slate-900">
-                        {documents.length}
-                      </div>
-                    </div>
-                    {(
-                      ["Critical", "Major", "Minor", "Advisory"] as Severity[]
-                    ).map((sev) => (
-                      <div
-                        key={sev}
-                        className="bg-slate-50 border border-slate-200 rounded p-3"
+              <div className="lg:col-span-2 bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                  <h2 className="font-semibold text-[#0F2942]">
+                    {activeProject
+                      ? `${activeProject.highway_code}: ${activeProject.name}`
+                      : "Select, create, or load the synthetic demo project"}
+                  </h2>
+                  {activeProject && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={handleProcess}
+                        disabled={busy || documents.length === 0}
+                        className="inline-flex items-center gap-1.5 bg-teal-700 hover:bg-teal-600 text-white text-sm font-medium px-3 py-1.5 rounded disabled:opacity-40"
                       >
-                        <div className="text-xs text-slate-500">{sev}</div>
+                        <Play className="w-4 h-4" />
+                        Run Extraction & Validation
+                      </button>
+                      <button
+                        onClick={handleDeleteProject}
+                        disabled={busy}
+                        title="Delete project"
+                        className="inline-flex items-center gap-1 border border-red-200 text-red-700 hover:bg-red-50 text-xs px-2.5 py-1.5 rounded"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {activeProject ? (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                      <div className="bg-slate-50 border border-slate-200 rounded p-3">
+                        <div className="text-xs text-slate-500">Documents</div>
                         <div className="text-2xl font-bold text-slate-900">
-                          {activeProject.finding_counts[sev] || 0}
+                          {documents.length}
                         </div>
                       </div>
-                    ))}
-                  </div>
+                      {(
+                        ["Critical", "Major", "Minor", "Advisory"] as Severity[]
+                      ).map((sev) => (
+                        <div
+                          key={sev}
+                          className="bg-slate-50 border border-slate-200 rounded p-3"
+                        >
+                          <div className="text-xs text-slate-500">{sev}</div>
+                          <div className="text-2xl font-bold text-slate-900">
+                            {activeProject.finding_counts[sev] || 0}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
 
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-700 mb-2">
-                      Uploaded Documents
-                    </h3>
-                    {documents.length === 0 ? (
-                      <p className="text-sm text-slate-500">
-                        No documents uploaded yet. Go to Upload & Classify to
-                        add DPR reports, technical schedules, GAD drawings, and
-                        BOQs.
-                      </p>
-                    ) : (
-                      <ul className="divide-y divide-slate-100 border border-slate-200 rounded">
-                        {documents.map((d) => (
-                          <li
-                            key={d.id}
-                            className="px-3 py-2 flex items-center justify-between text-sm"
-                          >
-                            <div className="flex items-center gap-2">
-                              {d.doc_type === "boq" ? (
-                                <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-                              ) : (
-                                <FileText className="w-4 h-4 text-sky-700" />
-                              )}
-                              <span className="font-medium">{d.filename}</span>
-                              <span className="text-xs bg-slate-100 px-2 py-0.5 rounded">
-                                {DOC_TYPE_LABEL[d.doc_type]}
-                              </span>
-                              {d.revision && (
-                                <span className="text-xs bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded">
-                                  Rev {d.revision}
-                                </span>
-                              )}
-                            </div>
-                            <span className="text-xs text-slate-500">
-                              {d.status} ({d.page_count}p)
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
+                    {findings.length > 0 && (
+                      <div className="bg-slate-50 border border-slate-200 rounded p-3 flex items-center justify-between text-xs">
+                        <span>
+                          <strong>Officer Review Progress:</strong>{" "}
+                          {reviewedCount} of {findings.length} findings reviewed
+                        </span>
+                        <button
+                          onClick={() => setActiveTab("findings")}
+                          className="text-[#0F2942] font-semibold underline"
+                        >
+                          Open Evidence & Review →
+                        </button>
+                      </div>
                     )}
+
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-700 mb-2">
+                        Uploaded Documents
+                      </h3>
+                      {documents.length === 0 ? (
+                        <p className="text-sm text-slate-500">
+                          No documents uploaded yet. Go to Upload & Classify to
+                          add DPR reports, technical schedules, GAD drawings,
+                          and BOQs, or click Load Synthetic Demo above.
+                        </p>
+                      ) : (
+                        <ul className="divide-y divide-slate-100 border border-slate-200 rounded">
+                          {documents.map((d) => (
+                            <li
+                              key={d.id}
+                              className="px-3 py-2 flex items-center justify-between text-sm"
+                            >
+                              <div className="flex items-center gap-2 flex-wrap">
+                                {d.doc_type === "boq" ? (
+                                  <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                                ) : (
+                                  <FileText className="w-4 h-4 text-sky-700" />
+                                )}
+                                <span className="font-medium">
+                                  {d.filename}
+                                </span>
+                                <span className="text-xs bg-slate-100 px-2 py-0.5 rounded">
+                                  {DOC_TYPE_LABEL[d.doc_type]}
+                                </span>
+                                {d.revision && (
+                                  <span className="text-xs bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded">
+                                    Rev {d.revision}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-xs text-slate-500">
+                                {d.status} ({d.page_count}p)
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ) : (
-                <p className="text-sm text-slate-500">
-                  Create a project on the left to start validating DPR files.
-                </p>
-              )}
+                ) : (
+                  <p className="text-sm text-slate-500">
+                    Create a project on the left or click{" "}
+                    <strong>Load Synthetic Demo</strong> in the top bar.
+                  </p>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -584,7 +771,10 @@ export default function HomePage() {
               </div>
               <ul className="divide-y divide-slate-100">
                 {documents.map((d) => (
-                  <li key={d.id} className="py-2.5 text-sm flex justify-between">
+                  <li
+                    key={d.id}
+                    className="py-2.5 text-sm flex justify-between items-center gap-2"
+                  >
                     <div>
                       <div className="font-medium">{d.filename}</div>
                       <div className="text-xs text-slate-500">
@@ -593,9 +783,19 @@ export default function HomePage() {
                         {d.parse_method || "pending"}
                       </div>
                     </div>
-                    <span className="text-xs font-medium text-slate-700 self-center">
-                      {d.status}
-                    </span>
+                    <div className="flex items-center gap-3">
+                      <span className="text-xs font-medium text-slate-700">
+                        {d.status}
+                      </span>
+                      <button
+                        onClick={() => handleDeleteDocument(d.id)}
+                        disabled={busy}
+                        title="Remove document"
+                        className="text-slate-400 hover:text-red-600"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -603,144 +803,247 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* 3. EXTRACTION REVIEW */}
+        {/* 3. EXTRACTION REVIEW + BOQ INSPECTOR */}
         {activeTab === "facts" && (
-          <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
-            <div className="flex items-center justify-between mb-4">
-              <div>
-                <h2 className="font-semibold text-[#0F2942]">
-                  Extracted Structure Parameters
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Inspect normalized chainages, spans, and widths. Correct any
-                  uncertain extraction and re-run validation.
-                </p>
+          <div className="space-y-6">
+            <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <div>
+                  <h2 className="font-semibold text-[#0F2942]">
+                    Extracted Structure Parameters
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Inspect normalized chainages, spans, and widths. Correct any
+                    uncertain extraction and re-run validation.
+                  </p>
+                </div>
+                <div className="flex items-center gap-3">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={uncertainOnly}
+                      onChange={(e) => setUncertainOnly(e.target.checked)}
+                    />
+                    Uncertain only
+                  </label>
+                  <button
+                    onClick={handleProcess}
+                    disabled={busy || !activeProjectId}
+                    className="inline-flex items-center gap-1.5 border border-slate-300 px-3 py-1.5 rounded text-sm hover:bg-slate-50"
+                  >
+                    <RefreshCw className="w-4 h-4" /> Re-extract All
+                  </button>
+                </div>
               </div>
-              <button
-                onClick={handleProcess}
-                disabled={busy || !activeProjectId}
-                className="inline-flex items-center gap-1.5 border border-slate-300 px-3 py-1.5 rounded text-sm hover:bg-slate-50"
-              >
-                <RefreshCw className="w-4 h-4" /> Re-extract All
-              </button>
-            </div>
 
-            {editingFact && (
-              <form
-                onSubmit={handleSaveFactCorrection}
-                className="mb-4 p-4 bg-amber-50 border border-amber-200 rounded grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
-              >
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Chainage
-                  </label>
-                  <input
-                    value={editChainage}
-                    onChange={(e) => setEditChainage(e.target.value)}
-                    className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Span (e.g. 20 m)
-                  </label>
-                  <input
-                    value={editSpan}
-                    onChange={(e) => setEditSpan(e.target.value)}
-                    className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Width (e.g. 7.5 m)
-                  </label>
-                  <input
-                    value={editWidth}
-                    onChange={(e) => setEditWidth(e.target.value)}
-                    className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
-                  />
-                </div>
-                <div className="flex gap-2">
-                  <button
-                    type="submit"
-                    className="bg-[#0F2942] text-white text-sm px-3 py-1.5 rounded"
-                  >
-                    Save & Revalidate
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditingFact(null)}
-                    className="border border-slate-300 bg-white text-sm px-3 py-1.5 rounded"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </form>
-            )}
+              {editingFact && (
+                <form
+                  onSubmit={handleSaveFactCorrection}
+                  className="mb-4 p-4 bg-amber-50 border border-amber-200 rounded grid grid-cols-1 sm:grid-cols-6 gap-3 items-end"
+                >
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Structure ID
+                    </label>
+                    <input
+                      value={editStructureId}
+                      onChange={(e) => setEditStructureId(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Structure Type
+                    </label>
+                    <input
+                      value={editStructureType}
+                      onChange={(e) => setEditStructureType(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Chainage
+                    </label>
+                    <input
+                      value={editChainage}
+                      onChange={(e) => setEditChainage(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Span (e.g. 20 m)
+                    </label>
+                    <input
+                      value={editSpan}
+                      onChange={(e) => setEditSpan(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Width (e.g. 7.5 m)
+                    </label>
+                    <input
+                      value={editWidth}
+                      onChange={(e) => setEditWidth(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="submit"
+                      className="bg-[#0F2942] text-white text-xs px-3 py-2 rounded"
+                    >
+                      Save & Revalidate
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingFact(null)}
+                      className="border border-slate-300 bg-white text-xs px-2.5 py-2 rounded"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 text-xs text-slate-500 uppercase">
-                    <th className="py-2 pr-3">Document</th>
-                    <th className="py-2 pr-3">ID / Type</th>
-                    <th className="py-2 pr-3">Chainage</th>
-                    <th className="py-2 pr-3">Span</th>
-                    <th className="py-2 pr-3">Width</th>
-                    <th className="py-2 pr-3">Method</th>
-                    <th className="py-2">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {facts.map((f) => (
-                    <tr key={f.id} className={f.uncertain ? "bg-amber-50/40" : ""}>
-                      <td className="py-2 pr-3">
-                        <div className="font-medium">{f.document_name}</div>
-                        <div className="text-xs text-slate-500">
-                          p.{f.page_number}
-                        </div>
-                      </td>
-                      <td className="py-2 pr-3">
-                        <span className="font-medium">
-                          {f.structure_id || "-"}
-                        </span>{" "}
-                        <span className="text-xs text-slate-600">
-                          ({f.structure_type || "unknown"})
-                        </span>
-                      </td>
-                      <td className="py-2 pr-3">{f.chainage_raw || "-"}</td>
-                      <td className="py-2 pr-3">
-                        {f.span_m !== null ? `${f.span_m} m` : "-"}
-                      </td>
-                      <td className="py-2 pr-3">
-                        {f.width_m !== null ? `${f.width_m} m` : "-"}
-                      </td>
-                      <td className="py-2 pr-3 text-xs text-slate-600">
-                        {f.extraction_method}
-                        {f.officer_corrected && (
-                          <span className="ml-1 text-emerald-700 font-medium">
-                            (edited)
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2">
-                        <button
-                          onClick={() => {
-                            setEditingFact(f);
-                            setEditChainage(f.chainage_raw || "");
-                            setEditSpan(f.span_raw || "");
-                            setEditWidth(f.width_raw || "");
-                          }}
-                          className="text-xs text-[#0F2942] underline"
-                        >
-                          Edit
-                        </button>
-                      </td>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-xs text-slate-500 uppercase">
+                      <th className="py-2 pr-3">Document</th>
+                      <th className="py-2 pr-3">ID / Type</th>
+                      <th className="py-2 pr-3">Chainage</th>
+                      <th className="py-2 pr-3">Span</th>
+                      <th className="py-2 pr-3">Width</th>
+                      <th className="py-2 pr-3">Method</th>
+                      <th className="py-2">Action</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {visibleFacts.map((f) => (
+                      <tr
+                        key={f.id}
+                        className={f.uncertain ? "bg-amber-50/40" : ""}
+                      >
+                        <td className="py-2 pr-3">
+                          <div className="font-medium">{f.document_name}</div>
+                          <div className="text-xs text-slate-500">
+                            p.{f.page_number}
+                          </div>
+                        </td>
+                        <td className="py-2 pr-3">
+                          <span className="font-medium">
+                            {f.structure_id || "-"}
+                          </span>{" "}
+                          <span className="text-xs text-slate-600">
+                            ({f.structure_type || "unknown"})
+                          </span>
+                        </td>
+                        <td className="py-2 pr-3">{f.chainage_raw || "-"}</td>
+                        <td className="py-2 pr-3">
+                          {f.span_m !== null ? `${f.span_m} m` : "-"}
+                        </td>
+                        <td className="py-2 pr-3">
+                          {f.width_m !== null ? `${f.width_m} m` : "-"}
+                        </td>
+                        <td className="py-2 pr-3 text-xs text-slate-600">
+                          {f.extraction_method}
+                          {f.officer_corrected && (
+                            <span className="ml-1 text-emerald-700 font-medium">
+                              (edited)
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2">
+                          <button
+                            onClick={() => {
+                              setEditingFact(f);
+                              setEditStructureId(f.structure_id || "");
+                              setEditStructureType(f.structure_type || "");
+                              setEditChainage(f.chainage_raw || "");
+                              setEditSpan(f.span_raw || "");
+                              setEditWidth(f.width_raw || "");
+                            }}
+                            className="text-xs text-[#0F2942] underline"
+                          >
+                            Edit
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
+
+            {boqItems.length > 0 && (
+              <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+                <h2 className="font-semibold text-[#0F2942] mb-3">
+                  Parsed Excel BOQ Line Items ({boqItems.length})
+                </h2>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-xs text-slate-500 uppercase">
+                        <th className="py-2 pr-3">Cell</th>
+                        <th className="py-2 pr-3">Code</th>
+                        <th className="py-2 pr-3">Description</th>
+                        <th className="py-2 pr-3">Qty</th>
+                        <th className="py-2 pr-3">Rate</th>
+                        <th className="py-2 pr-3">Stated</th>
+                        <th className="py-2">Expected</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {boqItems.map((b) => (
+                        <tr
+                          key={b.id}
+                          className={
+                            b.arithmetic_mismatch
+                              ? "bg-red-50/70"
+                              : b.is_total_row
+                              ? "bg-slate-50 font-semibold"
+                              : ""
+                          }
+                        >
+                          <td className="py-2 pr-3 text-xs font-mono">
+                            {b.cell_ref}
+                          </td>
+                          <td className="py-2 pr-3">{b.item_code || "-"}</td>
+                          <td className="py-2 pr-3">{b.description}</td>
+                          <td className="py-2 pr-3">
+                            {b.quantity !== null
+                              ? `${b.quantity} ${b.unit || ""}`
+                              : "-"}
+                          </td>
+                          <td className="py-2 pr-3">
+                            {b.rate !== null ? b.rate.toLocaleString() : "-"}
+                          </td>
+                          <td className="py-2 pr-3">
+                            {b.stated_amount !== null
+                              ? b.stated_amount.toLocaleString()
+                              : "-"}
+                          </td>
+                          <td className="py-2">
+                            {b.computed_amount !== null
+                              ? b.computed_amount.toLocaleString()
+                              : "-"}
+                            {b.arithmetic_mismatch && (
+                              <span className="ml-2 text-xs text-red-700 font-semibold">
+                                Mismatch
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -749,21 +1052,56 @@ export default function HomePage() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Findings List */}
             <div className="lg:col-span-5 bg-white rounded-lg border border-slate-200 p-4 shadow-sm space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="font-semibold text-[#0F2942] flex items-center gap-2">
-                  <ShieldAlert className="w-4 h-4" /> Discrepancies
-                </h2>
-                <select
-                  value={severityFilter}
-                  onChange={(e) => setSeverityFilter(e.target.value)}
-                  className="border border-slate-300 rounded px-2 py-1 text-xs"
-                >
-                  <option value="ALL">All Severities</option>
-                  <option value="Critical">Critical</option>
-                  <option value="Major">Major</option>
-                  <option value="Minor">Minor</option>
-                  <option value="Advisory">Advisory</option>
-                </select>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-semibold text-[#0F2942] flex items-center gap-2">
+                    <ShieldAlert className="w-4 h-4" /> Discrepancies (
+                    {filteredFindings.length})
+                  </h2>
+                  <select
+                    value={severityFilter}
+                    onChange={(e) => setSeverityFilter(e.target.value)}
+                    className="border border-slate-300 rounded px-2 py-1 text-xs"
+                  >
+                    <option value="ALL">All Severities</option>
+                    <option value="Critical">Critical</option>
+                    <option value="Major">Major</option>
+                    <option value="Minor">Minor</option>
+                    <option value="Advisory">Advisory</option>
+                  </select>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <select
+                    value={categoryFilter}
+                    onChange={(e) => setCategoryFilter(e.target.value)}
+                    className="border border-slate-300 rounded px-2 py-1 text-xs"
+                  >
+                    <option value="ALL">All Categories</option>
+                    {categories.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={reviewFilter}
+                    onChange={(e) => setReviewFilter(e.target.value)}
+                    className="border border-slate-300 rounded px-2 py-1 text-xs"
+                  >
+                    <option value="ALL">All Statuses</option>
+                    <option value="pending_review">Pending</option>
+                    <option value="accepted">Accepted</option>
+                    <option value="needs_investigation">Investigate</option>
+                    <option value="rejected">Rejected</option>
+                  </select>
+                  <input
+                    type="text"
+                    placeholder="Structure / km..."
+                    value={structureFilter}
+                    onChange={(e) => setStructureFilter(e.target.value)}
+                    className="border border-slate-300 rounded px-2 py-1 text-xs"
+                  />
+                </div>
               </div>
 
               <div className="space-y-2 max-h-[680px] overflow-y-auto pr-1">
@@ -855,15 +1193,22 @@ export default function HomePage() {
                             key={idx}
                             className="border border-slate-200 rounded p-3 bg-slate-50 flex flex-col gap-2"
                           >
-                            <div className="flex items-center justify-between text-xs">
+                            <div className="flex items-center justify-between text-xs gap-1">
                               <span className="font-semibold text-slate-800">
                                 {ev.document_name} (p.{ev.page_number})
                               </span>
-                              {ev.cell_ref && (
-                                <span className="bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded">
-                                  {ev.cell_ref}
-                                </span>
-                              )}
+                              <div className="flex items-center gap-1">
+                                {ev.revision && (
+                                  <span className="bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded">
+                                    {ev.revision}
+                                  </span>
+                                )}
+                                {ev.cell_ref && (
+                                  <span className="bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded">
+                                    {ev.cell_ref}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                             {(ev.raw_value || ev.normalized_value) && (
                               <div className="text-xs text-slate-700">
@@ -876,14 +1221,26 @@ export default function HomePage() {
                               {ev.snippet}
                             </div>
                             {isPdf && activeProjectId && (
-                              <iframe
-                                title={`${ev.document_name} p.${ev.page_number}`}
-                                src={`${documentFileUrl(
-                                  activeProjectId,
-                                  ev.document_id
-                                )}#page=${ev.page_number}`}
-                                className="w-full h-56 border border-slate-300 rounded bg-white"
-                              />
+                              <div className="space-y-1.5">
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img
+                                  alt={`${ev.document_name} page ${ev.page_number} highlighted evidence`}
+                                  src={pagePreviewUrl(activeProjectId, ev)}
+                                  className="w-full max-h-72 object-contain border border-slate-300 rounded bg-white"
+                                />
+                                <a
+                                  href={`${documentFileUrl(
+                                    activeProjectId,
+                                    ev.document_id
+                                  )}#page=${ev.page_number}`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 text-xs text-[#0F2942] underline"
+                                >
+                                  <ExternalLink className="w-3 h-3" /> Open full
+                                  PDF (p.{ev.page_number})
+                                </a>
+                              </div>
                             )}
                           </div>
                         );
@@ -893,10 +1250,20 @@ export default function HomePage() {
 
                   {/* Officer Review */}
                   <div className="border-t border-slate-200 pt-4 space-y-3">
-                    <h4 className="text-sm font-semibold text-[#0F2942]">
-                      Officer Decision (Status:{" "}
-                      {selectedFinding.review_status.replace("_", " ")})
-                    </h4>
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-sm font-semibold text-[#0F2942]">
+                        Officer Decision (Status:{" "}
+                        {selectedFinding.review_status.replace("_", " ")})
+                      </h4>
+                      {selectedFinding.reviewed_at && (
+                        <span className="text-xs text-slate-500">
+                          Reviewed:{" "}
+                          {new Date(
+                            selectedFinding.reviewed_at
+                          ).toLocaleString()}
+                        </span>
+                      )}
+                    </div>
                     <textarea
                       rows={2}
                       placeholder="Add officer observation / verification note..."
@@ -933,6 +1300,97 @@ export default function HomePage() {
                   </div>
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* 5. EXPORT & RULES */}
+        {activeTab === "export" && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-5 bg-white rounded-lg border border-slate-200 p-5 shadow-sm space-y-4">
+              <h2 className="font-semibold text-[#0F2942]">
+                Audit Report Export
+              </h2>
+              {!activeProject ? (
+                <p className="text-sm text-slate-500">
+                  Select a project to export its audit report.
+                </p>
+              ) : (
+                <>
+                  <div className="text-sm text-slate-700 space-y-1 bg-slate-50 border border-slate-200 rounded p-3">
+                    <div>
+                      <strong>Project:</strong> {activeProject.name} (
+                      {activeProject.highway_code})
+                    </div>
+                    <div>
+                      <strong>Documents:</strong> {documents.length}
+                    </div>
+                    <div>
+                      <strong>Findings:</strong> {findings.length} (
+                      {reviewedCount} reviewed,{" "}
+                      {findings.length - reviewedCount} pending)
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    The exported ReportLab PDF includes project metadata,
+                    severity breakdown, all findings with source document/page
+                    or cell citations, extracted snippets, suggested actions,
+                    and officer review notes.
+                  </p>
+                  <div className="flex flex-wrap gap-3">
+                    <a
+                      href={exportReportUrl(activeProject.id, "pdf")}
+                      className="inline-flex items-center gap-2 bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-medium px-4 py-2 rounded"
+                    >
+                      <Download className="w-4 h-4" /> Download Audit Report PDF
+                    </a>
+                    <a
+                      href={exportReportUrl(activeProject.id, "json")}
+                      className="inline-flex items-center gap-2 border border-slate-300 hover:bg-slate-50 text-slate-800 text-sm font-medium px-4 py-2 rounded"
+                    >
+                      Download JSON Bundle
+                    </a>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="lg:col-span-7 bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+              <h2 className="font-semibold text-[#0F2942] mb-1">
+                Versioned Validation & Compliance Rules (
+                {rulesManifest ? `v${rulesManifest.version}` : "..."})
+              </h2>
+              <p className="text-xs text-slate-500 mb-4">
+                IRC/MoRTH compliance rules remain explicitly disabled until
+                source edition, clause number, and applicability are verified.
+              </p>
+              <div className="space-y-2">
+                {(rulesManifest?.rules || []).map((r) => (
+                  <div
+                    key={r.rule_id}
+                    className="border border-slate-200 rounded p-3 flex items-start justify-between gap-3 text-sm"
+                  >
+                    <div>
+                      <div className="font-semibold text-slate-900">
+                        {r.rule_id} — {r.name}
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Tier: {r.tier}
+                        {r.applicability ? ` • ${r.applicability}` : ""}
+                      </div>
+                    </div>
+                    <span
+                      className={`text-xs font-medium px-2 py-0.5 rounded shrink-0 ${
+                        r.enabled
+                          ? "bg-emerald-100 text-emerald-800"
+                          : "bg-slate-100 text-slate-600"
+                      }`}
+                    >
+                      {r.enabled ? "Active" : "Not Evaluated"}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         )}

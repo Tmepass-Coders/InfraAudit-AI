@@ -255,6 +255,65 @@ def run_validation(
                     )
                 )
 
+        # CORE-006: Chainage consistency for matched Structure ID
+        if rule_enabled("CORE-006"):
+            ch_facts = [f for f in group_facts if f.get("chainage_m") is not None]
+            if len(ch_facts) >= 2:
+                vals = [f["chainage_m"] for f in ch_facts]
+                diff = round(max(vals) - min(vals), 2)
+                tol = rules.get("CORE-006", {}).get("tolerance_m", CHAINAGE_TOLERANCE_M)
+                crit_thresh = rules.get("CORE-006", {}).get("severity_critical_threshold_m", 50.0)
+                if diff > tol:
+                    sev = "Critical" if diff > crit_thresh else "Major"
+                    detail_parts = [
+                        f"{f['document_name']} p.{f['page_number']} reports {format_chainage(f['chainage_m'])} ({f.get('chainage_raw')})"
+                        for f in ch_facts
+                    ]
+                    findings.append(
+                        FindingDraft(
+                            rule_id="CORE-006",
+                            category="Cross-Document Consistency",
+                            severity=sev,
+                            title=f"Possible chainage discrepancy — {stype_disp} ({key})",
+                            summary=f"{'; '.join(detail_parts)}. Offset: {diff} m.",
+                            structure_key=key,
+                            chainage_display=ch_disp,
+                            suggested_action="Verify alignment chainage for this structure ID across DPR, schedule, and GAD.",
+                            clause_ref=None,
+                            evidence=[
+                                _fact_evidence(f, f.get("chainage_raw"), format_chainage(f["chainage_m"]))
+                                for f in ch_facts
+                            ],
+                        )
+                    )
+
+        # CORE-007: Structure type consistency across documents
+        if rule_enabled("CORE-007"):
+            type_facts = [f for f in group_facts if f.get("structure_type")]
+            distinct_types = {f["structure_type"] for f in type_facts}
+            if len(distinct_types) > 1:
+                detail_parts = [
+                    f"{f['document_name']} p.{f['page_number']} classifies as {display_structure_type(f['structure_type'])}"
+                    for f in type_facts
+                ]
+                findings.append(
+                    FindingDraft(
+                        rule_id="CORE-007",
+                        category="Cross-Document Consistency",
+                        severity="Major",
+                        title=f"Structure type mismatch — {key}",
+                        summary=f"{'; '.join(detail_parts)}.",
+                        structure_key=key,
+                        chainage_display=ch_disp,
+                        suggested_action="Reconcile structure classification across DPR report, schedule, and GAD drawing.",
+                        clause_ref=None,
+                        evidence=[
+                            _fact_evidence(f, f.get("structure_type"), display_structure_type(f["structure_type"]))
+                            for f in type_facts
+                        ],
+                    )
+                )
+
     # 3. Uncertain extractions (CORE-005)
     if rule_enabled("CORE-005"):
         for f in facts:

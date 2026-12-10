@@ -31,17 +31,23 @@ InfraAudit-AI/
 │   └── requirements.txt
 ├── frontend/
 │   ├── src/
-│   │   ├── app/page.tsx             # Dashboard, Upload, Extraction Review, Findings, Evidence Viewer, Export
+│   │   ├── app/page.tsx             # Dashboard, Upload, Extraction & BOQ, Evidence Viewer, Export & Rules
+│   │   ├── app/icon.svg             # App favicon
 │   │   └── lib/api.ts               # Typed FastAPI client
 │   └── package.json
 ├── rules/
 │   └── validation_rules.json        # Versioned deterministic rule definitions
 ├── fixtures/
-│   └── synthetic/                   # Synthetic DPR, Schedule, GAD, and BOQ test files
+│   └── synthetic/                   # Synthetic DPR/Schedule/GAD/BOQ, ground_truth.json & sample outputs
 ├── scripts/
 │   ├── generate_fixtures.py         # Generates synthetic test fixtures
+│   ├── evaluate_prototype.py        # Benchmarks extraction & validation on ground truth
 │   ├── setup.sh                     # Reproducible local setup script
 │   └── run_dev.sh                   # Starts FastAPI (:8000) and Next.js (:3000)
+├── docs/
+│   ├── CONCEPT_NOTE.md              # Deliverable 1: Hackathon concept note
+│   ├── TECHNICAL_DOCS.md            # Deliverable 4: Architecture, rules, benchmark & limitations
+│   └── SUBMISSION_CHECKLIST.md      # Pre-submission checklist for all 5 deliverables
 └── .gitignore                       # Keeps restricted NHAI samples, DBs, and caches out of Git
 ```
 
@@ -62,11 +68,13 @@ InfraAudit-AI/
    - `CORE-003` — Missing structure across uploaded core documents (`Major`)
    - `CORE-004` — Duplicate structure entry within the same document (`Minor`)
    - `CORE-005` — Uncertain or incomplete extracted parameters (`Advisory`)
+   - `CORE-006` — Cross-document chainage consistency (`Major` / `Critical`)
+   - `CORE-007` — Cross-document structure type consistency (`Major`)
    - `NEXT-001` — BOQ line-item arithmetic (`Quantity × Rate = Amount`, `Major`)
    - `NEXT-002` — BOQ sheet/grand total arithmetic (`Critical`)
    - `NEXT-003` — Document revision mismatch across project files (`Minor`)
    - `ADV-IRC-001` — Disabled by default (`clause_verified: false`) until IRC/MoRTH source, edition, clause, and applicability are verified.
-5. **Review & Export:** Inspect extracted facts, correct parameters and revalidate, accept/reject/flag findings with officer notes, view PDF pages side-by-side, and export a structured **ReportLab** audit PDF or JSON bundle.
+5. **Review & Export:** Inspect extracted structure parameters and parsed BOQ rows, correct values and revalidate, filter discrepancies by severity/category/status/structure, inspect side-by-side highlighted PDF page previews, record officer decisions, and export a structured **ReportLab** audit PDF or JSON bundle. Or click **Load Synthetic Demo** in the header to test the full pipeline in one click.
 
 ---
 
@@ -99,9 +107,17 @@ ollama pull qwen2.5:3b
 # Backend unit + end-to-end API pipeline tests
 .venv/bin/pytest -v backend/tests/test_pipeline.py
 
+# Synthetic ground-truth evaluation benchmark + sample audit export
+.venv/bin/python scripts/evaluate_prototype.py
+
 # Frontend TypeScript + Next.js production build check
 cd frontend && npm run build
 ```
+
+### Verified Local Results (Synthetic Benchmark & Tests)
+- **Pytest (`backend/tests/test_pipeline.py`):** `4 passed` (`test_normalizers`, `test_end_to_end_pipeline`, `test_demo_loader`, `test_chainage_and_type_mismatch_rules`)
+- **Synthetic Benchmark (`scripts/evaluate_prototype.py`):** `41.81 ms` end-to-end processing, `6/6` ground-truth fact matches (`fact_recall: 1.0`), `discrepancy_precision: 1.0`, `discrepancy_recall: 1.0` across `6` findings
+- **Frontend Production Build (`frontend/`):** `next build` (`Next.js 15.5.29`) compiled and type-checked cleanly
 
 ### 3. Run the Application Locally
 ```bash
@@ -113,13 +129,16 @@ cd frontend && npm run build
 ### Key API Endpoints
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/health` | Check backend, SQLite, Ollama, and OCR status |
-| `POST /api/projects`, `GET /api/projects` | Create and list DPR validation projects |
-| `POST /api/projects/{id}/documents` | Upload and classify DPR, Schedule, GAD, or BOQ files |
+| `GET /api/health`, `GET /api/rules` | Check backend/Ollama/OCR status and rules manifest (`v1.0.0`) |
+| `POST /api/demo/load` | Create and process a ready-to-inspect synthetic demo project |
+| `POST /api/projects`, `GET /api/projects`, `DELETE /api/projects/{id}` | Create, list, and delete DPR validation projects |
+| `POST /api/projects/{id}/documents`, `DELETE /api/projects/{id}/documents/{doc_id}` | Upload/classify or remove DPR, Schedule, GAD, and BOQ files |
 | `POST /api/projects/{id}/process` | Run parsing, normalization, and validation rules |
-| `GET /api/projects/{id}/facts`, `PATCH /api/facts/{fact_id}` | Inspect and correct extracted parameters |
+| `GET /api/projects/{id}/facts`, `PATCH /api/facts/{fact_id}` | Inspect and correct extracted structure parameters |
+| `GET /api/projects/{id}/boq` | Inspect parsed Excel BOQ line items and arithmetic mismatches |
 | `POST /api/projects/{id}/revalidate` | Re-run deterministic rules after fact edits |
 | `GET /api/projects/{id}/findings`, `PATCH /api/findings/{finding_id}/review` | Filter findings and record officer decisions |
+| `GET /api/projects/{id}/documents/{doc_id}/pages/{page_number}/preview` | Render source PDF page PNG with bounding-box/snippet highlights |
 | `GET /api/projects/{id}/export?format=pdf\|json` | Export ReportLab audit PDF or JSON summary |
 
 ---

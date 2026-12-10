@@ -9,11 +9,13 @@ from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+import pymupdf
 
-from .config import EXPORT_DIR, UPLOAD_DIR, ensure_dirs
+from .config import BASE_DIR, BOQ_AMOUNT_TOLERANCE_INR, EXPORT_DIR, RULES_PATH, UPLOAD_DIR, ensure_dirs
 from .db import get_conn, init_db, row_to_fact, row_to_finding, utc_now
 from .models import (
+    BOQItemOut,
     DocumentOut,
     DocumentType,
     ExtractedFactOut,
@@ -56,14 +58,54 @@ app.add_middleware(
 )
 
 
+def _load_rules_manifest() -> dict:
+    if not RULES_PATH.exists():
+        return {"version": "unknown", "rules": []}
+    return json.loads(RULES_PATH.read_text(encoding="utf-8"))
+
+
+def _insert_findings(conn, project_id: int, finding_drafts, now: str) -> None:
+    for fd in finding_drafts:
+        conn.execute(
+            """
+            INSERT INTO findings (
+                project_id, rule_id, category, severity, title, summary,
+                structure_key, chainage_display, suggested_action, clause_ref,
+                evidence_json, review_status, officer_note, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', '', ?)
+            """,
+            (
+                project_id,
+                fd.rule_id,
+                fd.category,
+                fd.severity,
+                fd.title,
+                fd.summary,
+                fd.structure_key,
+                fd.chainage_display,
+                fd.suggested_action,
+                fd.clause_ref,
+                json.dumps(fd.evidence),
+                now,
+            ),
+        )
+
+
 @app.get("/api/health")
 def health() -> dict:
     init_db()
+    manifest = _load_rules_manifest()
     return {
         "status": "ok",
+        "rules_version": manifest.get("version", "unknown"),
         "ollama": check_ollama_status(),
         "ocr": get_ocr_capabilities(),
     }
+
+
+@app.get("/api/rules")
+def get_rules() -> dict:
+    return _load_rules_manifest()
 
 
 @app.post("/api/projects", response_model=ProjectOut)
@@ -219,6 +261,51 @@ def download_document(project_id: int, doc_id: int) -> FileResponse:
     return FileResponse(path, media_type=media_type, filename=row["filename"])
 
 
+@app.get("/api/projects/{project_id}/documents/{doc_id}/pages/{page_number}/preview")
+def preview_document_page(
+    project_id: int,
+    doc_id: int,
+    page_number: int,
+    x0: Optional[float] = None,
+    y0: Optional[float] = None,
+    x1: Optional[float] = None,
+    y1: Optional[float] = None,
+    q: Optional[str] = None,
+) -> Response:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM documents WHERE id = ? AND project_id = ?", (doc_id, project_id)
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+    path = Path(row["stored_path"])
+    if not path.exists() or path.suffix.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="Page preview is only supported for PDF documents")
+
+    doc = pymupdf.open(path)
+    try:
+        if page_number < 1 or page_number > len(doc):
+            raise HTTPException(status_code=404, detail="Page number out of range")
+        page = doc[page_number - 1]
+        rects: list[pymupdf.Rect] = []
+        if None not in (x0, y0, x1, y1):
+            rects.append(pymupdf.Rect(float(x0), float(y0), float(x1), float(y1)))
+        elif q:
+            rects.extend(page.search_for(q.strip()[:80]))
+
+        if rects:
+            shape = page.new_shape()
+            for r in rects:
+                shape.draw_rect(r)
+            shape.finish(color=(0.86, 0.22, 0.05), fill=(1.0, 0.88, 0.25), fill_opacity=0.35, width=1.8)
+            shape.commit()
+
+        pix = page.get_pixmap(dpi=140)
+        return Response(content=pix.tobytes("png"), media_type="image/png")
+    finally:
+        doc.close()
+
+
 @app.post("/api/projects/{project_id}/process")
 def process_project(project_id: int) -> dict:
     with get_conn() as conn:
@@ -337,30 +424,7 @@ def process_project(project_id: int) -> dict:
         boq_list = [dict(r) for r in boq_rows_db]
 
         finding_drafts = run_validation(facts_list, boq_list, doc_dicts)
-        for fd in finding_drafts:
-            conn.execute(
-                """
-                INSERT INTO findings (
-                    project_id, rule_id, category, severity, title, summary,
-                    structure_key, chainage_display, suggested_action, clause_ref,
-                    evidence_json, review_status, officer_note, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', '', ?)
-                """,
-                (
-                    project_id,
-                    fd.rule_id,
-                    fd.category,
-                    fd.severity,
-                    fd.title,
-                    fd.summary,
-                    fd.structure_key,
-                    fd.chainage_display,
-                    fd.suggested_action,
-                    fd.clause_ref,
-                    json.dumps(fd.evidence),
-                    now,
-                ),
-            )
+        _insert_findings(conn, project_id, finding_drafts, now)
 
     return {
         "project_id": project_id,
@@ -445,31 +509,7 @@ def revalidate_project(project_id: int) -> dict:
         facts_list = [row_to_fact(r, doc_map) for r in fact_rows]
         boq_list = [dict(r) for r in boq_rows]
         finding_drafts = run_validation(facts_list, boq_list, [dict(r) for r in doc_rows])
-        now = utc_now()
-        for fd in finding_drafts:
-            conn.execute(
-                """
-                INSERT INTO findings (
-                    project_id, rule_id, category, severity, title, summary,
-                    structure_key, chainage_display, suggested_action, clause_ref,
-                    evidence_json, review_status, officer_note, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', '', ?)
-                """,
-                (
-                    project_id,
-                    fd.rule_id,
-                    fd.category,
-                    fd.severity,
-                    fd.title,
-                    fd.summary,
-                    fd.structure_key,
-                    fd.chainage_display,
-                    fd.suggested_action,
-                    fd.clause_ref,
-                    json.dumps(fd.evidence),
-                    now,
-                ),
-            )
+        _insert_findings(conn, project_id, finding_drafts, utc_now())
     return {"project_id": project_id, "findings_generated": len(finding_drafts)}
 
 
@@ -528,3 +568,122 @@ def export_report(project_id: int, format: str = "pdf"):
     out_path = EXPORT_DIR / f"audit_report_project_{project_id}.pdf"
     export_audit_pdf(out_path, dict(proj), docs, findings)
     return FileResponse(out_path, media_type="application/pdf", filename=out_path.name)
+
+
+@app.get("/api/projects/{project_id}/boq", response_model=list[BOQItemOut])
+def list_boq_items(project_id: int) -> list[BOQItemOut]:
+    with get_conn() as conn:
+        doc_rows = conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()
+        doc_map = {r["id"]: r["filename"] for r in doc_rows}
+        rows = conn.execute(
+            "SELECT * FROM boq_items WHERE project_id = ? ORDER BY document_id, row_number",
+            (project_id,),
+        ).fetchall()
+
+    results: list[BOQItemOut] = []
+    for r in rows:
+        stated = r["stated_amount"]
+        computed = r["computed_amount"]
+        mismatch = (
+            not bool(r["is_total_row"])
+            and stated is not None
+            and computed is not None
+            and abs(stated - computed) > BOQ_AMOUNT_TOLERANCE_INR
+        )
+        results.append(
+            BOQItemOut(
+                id=r["id"],
+                project_id=r["project_id"],
+                document_id=r["document_id"],
+                document_name=doc_map.get(r["document_id"], f"boq-{r['document_id']}"),
+                sheet_name=r["sheet_name"],
+                row_number=r["row_number"],
+                item_code=r["item_code"],
+                description=r["description"],
+                unit=r["unit"],
+                quantity=r["quantity"],
+                rate=r["rate"],
+                stated_amount=stated,
+                computed_amount=computed,
+                is_total_row=bool(r["is_total_row"]),
+                cell_ref=r["cell_ref"],
+                arithmetic_mismatch=mismatch,
+                source_snippet=r["source_snippet"],
+            )
+        )
+    return results
+
+
+@app.delete("/api/projects/{project_id}/documents/{doc_id}")
+def delete_document(project_id: int, doc_id: int) -> dict:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM documents WHERE id = ? AND project_id = ?", (doc_id, project_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+        stored_path = Path(row["stored_path"])
+        conn.execute("DELETE FROM extracted_facts WHERE document_id = ?", (doc_id,))
+        conn.execute("DELETE FROM boq_items WHERE document_id = ?", (doc_id,))
+        conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+    if stored_path.exists():
+        stored_path.unlink(missing_ok=True)
+    return {"deleted_document_id": doc_id}
+
+
+@app.delete("/api/projects/{project_id}")
+def delete_project(project_id: int) -> dict:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Project not found")
+        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+    proj_dir = UPLOAD_DIR / f"project_{project_id}"
+    if proj_dir.exists():
+        shutil.rmtree(proj_dir, ignore_errors=True)
+    return {"deleted_project_id": project_id}
+
+
+@app.post("/api/demo/load")
+def load_synthetic_demo() -> dict:
+    """Create and process a ready-to-inspect project from fixtures/synthetic/."""
+    fixture_dir = BASE_DIR / "fixtures" / "synthetic"
+    specs = [
+        ("dpr_report", "R1", fixture_dir / "synthetic_dpr_report.pdf"),
+        ("technical_schedule", "R1", fixture_dir / "synthetic_technical_schedule.pdf"),
+        ("gad_drawing", None, fixture_dir / "synthetic_gad_drawing.pdf"),
+        ("boq", "R1", fixture_dir / "synthetic_boq.xlsx"),
+    ]
+    missing = [str(p) for _, _, p in specs if not p.exists()]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"Synthetic fixtures missing: {missing}")
+
+    ensure_dirs()
+    now = utc_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO projects (name, highway_code, description, created_at) VALUES (?, ?, ?, ?)",
+            (
+                "Synthetic Demo — NH-48 DPR Package",
+                "NH-48",
+                "Pre-loaded synthetic DPR, Schedule, GAD, and BOQ demonstrating cross-document validation.",
+                now,
+            ),
+        )
+        project_id = cur.lastrowid
+        proj_dir = UPLOAD_DIR / f"project_{project_id}"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+
+        for doc_type, rev, src_path in specs:
+            dst_path = proj_dir / f"{uuid.uuid4().hex[:8]}_{src_path.name}"
+            shutil.copy2(src_path, dst_path)
+            conn.execute(
+                """
+                INSERT INTO documents (project_id, filename, stored_path, doc_type, revision, page_count, status, uploaded_at)
+                VALUES (?, ?, ?, ?, ?, 0, 'uploaded', ?)
+                """,
+                (project_id, src_path.name, str(dst_path), doc_type, rev, now),
+            )
+
+    summary = process_project(project_id)
+    return summary

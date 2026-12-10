@@ -133,3 +133,99 @@ def test_end_to_end_pipeline(isolated_env):
     pdf_resp = client.get(f"/api/projects/{project_id}/export?format=pdf")
     assert pdf_resp.status_code == 200
     assert pdf_resp.content[:4] == b"%PDF"
+
+    # Highlighted PNG page preview
+    docs = client.get(f"/api/projects/{project_id}/documents").json()
+    dpr_doc = [d for d in docs if d["doc_type"] == "dpr_report"][0]
+    prev_resp = client.get(
+        f"/api/projects/{project_id}/documents/{dpr_doc['id']}/pages/1/preview?x0=50&y0=50&x1=300&y1=150"
+    )
+    assert prev_resp.status_code == 200
+    assert prev_resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # BOQ inspector & rules manifest
+    boq_resp = client.get(f"/api/projects/{project_id}/boq")
+    assert boq_resp.status_code == 200
+    boq_items = boq_resp.json()
+    assert len(boq_items) == 3
+    assert any(item["arithmetic_mismatch"] for item in boq_items)
+
+    rules_resp = client.get("/api/rules")
+    assert rules_resp.status_code == 200
+    assert rules_resp.json()["version"] == "1.0.0"
+
+    # Delete document & project cleanup
+    del_doc = client.delete(f"/api/projects/{project_id}/documents/{dpr_doc['id']}")
+    assert del_doc.status_code == 200
+    del_proj = client.delete(f"/api/projects/{project_id}")
+    assert del_proj.status_code == 200
+
+
+def test_demo_loader(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    client, fixtures_dir = isolated_env
+    from app import main
+
+    monkeypatch.setattr(main, "BASE_DIR", fixtures_dir.parent)
+    # Copy generated temp fixtures into BASE_DIR / fixtures / synthetic if needed
+    expected_dir = fixtures_dir.parent / "fixtures" / "synthetic"
+    expected_dir.mkdir(parents=True, exist_ok=True)
+    for f in list(fixtures_dir.iterdir()):
+        if f.is_file():
+            (expected_dir / f.name).write_bytes(f.read_bytes())
+
+    resp = client.post("/api/demo/load")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["documents_processed"] == 4
+    assert body["findings_generated"] >= 6
+
+
+def test_chainage_and_type_mismatch_rules():
+    from app.services.validator import run_validation
+
+    docs = [
+        {"id": 1, "filename": "dpr.pdf", "doc_type": "dpr_report", "revision": "R1"},
+        {"id": 2, "filename": "sched.pdf", "doc_type": "technical_schedule", "revision": "R1"},
+    ]
+    facts = [
+        {
+            "document_id": 1,
+            "document_name": "dpr.pdf",
+            "doc_type": "dpr_report",
+            "page_number": 5,
+            "structure_id": "MNB-02",
+            "structure_type": "minor_bridge",
+            "chainage_raw": "22+100",
+            "chainage_m": 22100.0,
+            "span_raw": "20 m",
+            "span_m": 20.0,
+            "width_raw": "7.5 m",
+            "width_m": 7.5,
+            "revision": "R1",
+            "source_snippet": "MNB-02 Minor Bridge at 22+100",
+            "bbox": None,
+            "uncertain": False,
+        },
+        {
+            "document_id": 2,
+            "document_name": "sched.pdf",
+            "doc_type": "technical_schedule",
+            "page_number": 2,
+            "structure_id": "MNB-02",
+            "structure_type": "box_culvert",
+            "chainage_raw": "22+180",
+            "chainage_m": 22180.0,
+            "span_raw": "20 m",
+            "span_m": 20.0,
+            "width_raw": "7.5 m",
+            "width_m": 7.5,
+            "revision": "R1",
+            "source_snippet": "MNB-02 Box Culvert at 22+180",
+            "bbox": None,
+            "uncertain": False,
+        },
+    ]
+    findings = run_validation(facts, [], docs)
+    rule_ids = {f.rule_id for f in findings}
+    assert "CORE-006" in rule_ids
+    assert "CORE-007" in rule_ids

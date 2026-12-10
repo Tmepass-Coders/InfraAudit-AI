@@ -1,0 +1,248 @@
+[
+  {
+    "rule_id": "CORE-004",
+    "category": "Completeness & Consistency",
+    "severity": "Minor",
+    "title": "Duplicate structure entry in synthetic_technical_schedule.pdf",
+    "summary": "Box Culvert at chainage 14+200 appears multiple times in synthetic_technical_schedule.pdf (pages 1 and 1).",
+    "structure_key": "BC-01",
+    "chainage_display": "14+200",
+    "suggested_action": "Confirm whether duplicate row/callout is intentional or remove redundant entry.",
+    "clause_ref": null,
+    "evidence": [
+      {
+        "document_id": 2,
+        "document_name": "synthetic_technical_schedule.pdf",
+        "doc_type": "technical_schedule",
+        "page_number": 1,
+        "revision": "R1",
+        "raw_value": "14+200",
+        "normalized_value": "14+200",
+        "snippet": "Structure ID: BC-01 | Structure Type: Box Culvert | Chainage: 14+200 | Span: 2 x 4.0 m | Carriageway Width: 12.0 m | Rev: R1",
+        "bbox": {
+          "x0": 60.14,
+          "y0": 154.0,
+          "x1": 535.14,
+          "y1": 250.0
+        }
+      },
+      {
+        "document_id": 2,
+        "document_name": "synthetic_technical_schedule.pdf",
+        "doc_type": "technical_schedule",
+        "page_number": 1,
+        "revision": "R1",
+        "raw_value": "14+200",
+        "normalized_value": "14+200",
+        "snippet": "Structure ID: BC-01 | Structure Type: Box Culvert | Chainage: 14+200 | Span: 2 x 4.0 m | Carriageway Width: 12.0 m | Rev: R1",
+        "bbox": {
+          "x0": 60.14,
+          "y0": 154.0,
+          "x1": 535.14,
+          "y1": 250.0
+        }
+      }
+    ],
+    "review_status": "pending_review",
+    "officer_note": ""
+  },
+  {
+    "rule_id": "CORE-001",
+    "category": "Cross-Document Consistency",
+    "severity": "Major",
+    "title": "Possible width discrepancy \u2014 Minor Bridge (MNB-01)",
+    "summary": "synthetic_dpr_report.pdf p.1 reports 7.5 m (7.5 m); synthetic_technical_schedule.pdf p.1 reports 7.0 m (7.0 m); synthetic_gad_drawing.pdf p.1 reports 7.5 m (7500 mm). Difference: 0.5 m.",
+    "structure_key": "MNB-01",
+    "chainage_display": "12+450",
+    "suggested_action": "Verify approved carriageway/deck width and reconcile DPR, schedule, and GAD drawing.",
+    "clause_ref": null,
+    "evidence": [
+      {
+        "document_id": 1,
+        "document_name": "synthetic_dpr_report.pdf",
+        "doc_type": "dpr_report",
+        "page_number": 1,
+        "revision": "R1",
+        "raw_value": "7.5 m",
+        "normalized_value": "7.5 m",
+        "snippet": "4.1 Minor Bridge MNB-01 at Chainage 12+450: Proposed single-span PSC girder bridge with clear | span: 20 m and carriageway width: 7.5 m over seasonal nallah.",
+        "bbox": {
+          "x0": 78.0,
+          "y0": 189.25,
+          "x1": 513.46,
+          "y1": 202.99
+        }
+      },
+      {
+        "document_id": 2,
+        "document_name": "synthetic_technical_schedule.pdf",
+        "doc_type": "technical_schedule",
+        "page_number": 1,
+        "revision": "R1",
+        "raw_value": "7.0 m",
+        "normalized_value": "7.0 m",
+        "snippet": "Structure ID: MNB-01 | Structure Type: Minor Bridge | Chainage: 12+450 | Span: 20 m | Carriageway Width: 7.0 m | Rev: R1",
+        "bbox": {
+          "x0": 60.14,
+          "y0": 154.0,
+          "x1": 535.14,
+          "y1": 250.0
+        }
+      },
+      {
+        "document_id": 3,
+        "document_name": "synthetic_gad_drawing.pdf",
+        "doc_type": "gad_drawing",
+        "page_number": 1,
+        "revision": "R2",
+        "raw_value": "7500 mm",
+        "normalized_value": "7.5 m",
+        "snippet": "Structure ID: MNB-01 | Minor Bridge | Chainage: Km 12.450 | Clear Span: 20000 mm | Carriageway Width: 7500 mm | SPAN = 20000 mm | WIDTH = 7500 mm",
+        "bbox": {
+          "x0": 45.0,
+          "y0": 73.17,
+          "x1": 336.83,
+          "y1": 88.29
+        }
+      }
+    ],
+    "review_status": "pending_review",
+    "officer_note": ""
+  },
+  {
+    "rule_id": "CORE-003",
+    "category": "Completeness & Consistency",
+    "severity": "Major",
+    "title": "Structure missing from gad_drawing, technical_schedule \u2014 VUP (VUP-01)",
+    "summary": "VUP at chainage 18+000 was found in dpr_report, but no matching entry was detected in gad_drawing, technical_schedule.",
+    "structure_key": "VUP-01",
+    "chainage_display": "18+000",
+    "suggested_action": "Confirm whether structure was omitted from the schedule/report or listed under a different chainage/ID.",
+    "clause_ref": null,
+    "evidence": [
+      {
+        "document_id": 1,
+        "document_name": "synthetic_dpr_report.pdf",
+        "doc_type": "dpr_report",
+        "page_number": 2,
+        "revision": "R1",
+        "raw_value": "18+000",
+        "normalized_value": "18+000",
+        "snippet": "4.3 Vehicular Underpass VUP-01 at Chainage 18+000 | Proposed VUP-01 at Chainage 18+000 with span: 1 x 20 m and carriageway width: 12.0 m.",
+        "bbox": {
+          "x0": 78.0,
+          "y0": 149.02,
+          "x1": 427.76,
+          "y1": 168.3
+        }
+      }
+    ],
+    "review_status": "pending_review",
+    "officer_note": ""
+  },
+  {
+    "rule_id": "NEXT-001",
+    "category": "BOQ Arithmetic",
+    "severity": "Major",
+    "title": "BOQ line arithmetic mismatch (BOQ_Structures!F3)",
+    "summary": "Item 'RCC M35 superstructure for MNB-01' has Qty (250.0) \u00d7 Rate (8500.0) = 2,125,000.00, but stated amount is 2,200,000.00 (difference: 75,000.00).",
+    "structure_key": "5.02",
+    "chainage_display": null,
+    "suggested_action": "Recalculate BOQ line item amount and correct spreadsheet formula/value.",
+    "clause_ref": null,
+    "evidence": [
+      {
+        "document_id": 4,
+        "document_name": "synthetic_boq.xlsx",
+        "doc_type": "boq",
+        "page_number": 1,
+        "cell_ref": "BOQ_Structures!F3",
+        "raw_value": "Stated 2,200,000.00",
+        "normalized_value": "Expected 2,125,000.00",
+        "snippet": "Row 3: [5.02] RCC M35 superstructure for MNB-01 | Unit=cum | Qty=250.0 | Rate=8500.0 | Stated=2200000.0"
+      }
+    ],
+    "review_status": "pending_review",
+    "officer_note": ""
+  },
+  {
+    "rule_id": "NEXT-002",
+    "category": "BOQ Arithmetic",
+    "severity": "Critical",
+    "title": "BOQ sheet total mismatch (BOQ_Structures!F4)",
+    "summary": "Sheet 'BOQ_Structures' line items sum to 2,575,000.00, but 'Total Structures BOQ' states 2,650,000.00 (difference: 75,000.00).",
+    "structure_key": "BOQ_Structures!F4",
+    "chainage_display": null,
+    "suggested_action": "Reconcile BOQ subtotal/grand total against individual line items.",
+    "clause_ref": null,
+    "evidence": [
+      {
+        "document_id": 4,
+        "document_name": "synthetic_boq.xlsx",
+        "doc_type": "boq",
+        "page_number": 1,
+        "cell_ref": "BOQ_Structures!F4",
+        "raw_value": "Stated 2,650,000.00",
+        "normalized_value": "Sum 2,575,000.00",
+        "snippet": "Row 4: [-] Total Structures BOQ | Unit=- | Qty=None | Rate=None | Stated=2650000.0"
+      }
+    ],
+    "review_status": "pending_review",
+    "officer_note": ""
+  },
+  {
+    "rule_id": "NEXT-003",
+    "category": "Revision Control",
+    "severity": "Minor",
+    "title": "Inconsistent document revisions across project files",
+    "summary": "Uploaded project documents carry differing revisions: R1, R2.",
+    "structure_key": null,
+    "chainage_display": null,
+    "suggested_action": "Verify that all DPR chapters, schedules, and GAD drawings belong to the latest approved revision.",
+    "clause_ref": null,
+    "evidence": [
+      {
+        "document_id": 1,
+        "document_name": "synthetic_dpr_report.pdf",
+        "doc_type": "dpr_report",
+        "page_number": 1,
+        "revision": "R1",
+        "raw_value": "R1",
+        "normalized_value": "R1",
+        "snippet": "Document synthetic_dpr_report.pdf (dpr_report) marked revision R1"
+      },
+      {
+        "document_id": 2,
+        "document_name": "synthetic_technical_schedule.pdf",
+        "doc_type": "technical_schedule",
+        "page_number": 1,
+        "revision": "R1",
+        "raw_value": "R1",
+        "normalized_value": "R1",
+        "snippet": "Document synthetic_technical_schedule.pdf (technical_schedule) marked revision R1"
+      },
+      {
+        "document_id": 3,
+        "document_name": "synthetic_gad_drawing.pdf",
+        "doc_type": "gad_drawing",
+        "page_number": 1,
+        "revision": "R2",
+        "raw_value": "R2",
+        "normalized_value": "R2",
+        "snippet": "Document synthetic_gad_drawing.pdf (gad_drawing) marked revision R2"
+      },
+      {
+        "document_id": 4,
+        "document_name": "synthetic_boq.xlsx",
+        "doc_type": "boq",
+        "page_number": 1,
+        "revision": "R1",
+        "raw_value": "R1",
+        "normalized_value": "R1",
+        "snippet": "Document synthetic_boq.xlsx (boq) marked revision R1"
+      }
+    ],
+    "review_status": "pending_review",
+    "officer_note": ""
+  }
+]

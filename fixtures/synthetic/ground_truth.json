@@ -1,0 +1,61 @@
+{
+  "dataset": "synthetic_nh48_v1",
+  "expected_facts": [
+    {
+      "doc_type": "dpr_report",
+      "structure_id": "MNB-01",
+      "structure_type": "minor_bridge",
+      "chainage_m": 12450.0,
+      "span_m": 20.0,
+      "width_m": 7.5
+    },
+    {
+      "doc_type": "dpr_report",
+      "structure_id": "BC-01",
+      "structure_type": "box_culvert",
+      "chainage_m": 14200.0,
+      "span_m": 8.0,
+      "width_m": 12.0
+    },
+    {
+      "doc_type": "dpr_report",
+      "structure_id": "VUP-01",
+      "structure_type": "vup",
+      "chainage_m": 18000.0,
+      "span_m": 20.0,
+      "width_m": 12.0
+    },
+    {
+      "doc_type": "technical_schedule",
+      "structure_id": "MNB-01",
+      "structure_type": "minor_bridge",
+      "chainage_m": 12450.0,
+      "span_m": 20.0,
+      "width_m": 7.0
+    },
+    {
+      "doc_type": "technical_schedule",
+      "structure_id": "BC-01",
+      "structure_type": "box_culvert",
+      "chainage_m": 14200.0,
+      "span_m": 8.0,
+      "width_m": 12.0
+    },
+    {
+      "doc_type": "gad_drawing",
+      "structure_id": "MNB-01",
+      "structure_type": "minor_bridge",
+      "chainage_m": 12450.0,
+      "span_m": 20.0,
+      "width_m": 7.5
+    }
+  ],
+  "expected_finding_rules": [
+    "CORE-001",
+    "CORE-003",
+    "CORE-004",
+    "NEXT-001",
+    "NEXT-002",
+    "NEXT-003"
+  ]
+}
