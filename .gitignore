@@ -1,0 +1,32 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Node / Next.js
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/build/
+
+# Local runtime & secrets
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+data/uploads/
+data/exports/
+
+# Restricted NHAI sample documents & real outputs (keep out of repo!)
+data/nhai_samples/
+samples/
+*.pdf
+!fixtures/synthetic/*.pdf
+!References/*.pdf
+
+# Model weights & caches
+models/
+.ollama/

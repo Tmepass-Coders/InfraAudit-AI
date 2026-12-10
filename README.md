@@ -1,2 +1,129 @@
 # InfraAudit-AI
-An AI-powered DPR validation platform for NHAI that automates document extraction, cross-document consistency checking, technical compliance validation, and evidence-backed audit reporting.
+
+AI-assisted engineering review assistant for **NHAI Detailed Project Report (DPR)** validation, cross-document consistency checking, BOQ arithmetic verification, and evidence-backed audit reporting (NHAI Innovation Hackathon 8.0).
+
+> **Engineering Review Assistant (Not Auto-Approval):** InfraAudit-AI assists NHAI reviewing officers rather than acting as a general-purpose chatbot or automated approval system. Every finding links directly to its source document, page or spreadsheet cell reference, raw vs. normalized values, and extracted snippet, and starts in `pending_review` status for human decision.
+
+---
+
+## Repository Structure
+
+```text
+InfraAudit-AI/
+├── backend/
+│   ├── app/
+│   │   ├── main.py                  # FastAPI REST API & PDF file serving
+│   │   ├── config.py                # Paths, tolerances, and Ollama settings
+│   │   ├── db.py                    # SQLite schema & row mappers
+│   │   ├── models.py                # Pydantic request/response schemas
+│   │   ├── parsers/
+│   │   │   ├── pdf_parser.py        # PyMuPDF text/coordinates + pdfplumber tables
+│   │   │   ├── drawing_parser.py    # GAD drawing parser + revision detection + OCR hook
+│   │   │   ├── boq_parser.py        # openpyxl Excel BOQ parser
+│   │   │   └── ocr_helper.py        # Optional local Tesseract / PaddleOCR detection
+│   │   └── services/
+│   │       ├── normalizer.py        # Chainage (12+450 / Km 12.450), units (mm/cm/m/km), structure IDs
+│   │       ├── extractor.py         # Deterministic table/text extraction + optional Ollama fallback
+│   │       ├── validator.py         # Deterministic cross-document, BOQ, & revision checks
+│   │       └── exporter.py          # ReportLab PDF audit report generator
+│   ├── tests/
+│   │   └── test_pipeline.py         # Pytest suite (normalizers + end-to-end API pipeline)
+│   └── requirements.txt
+├── frontend/
+│   ├── src/
+│   │   ├── app/page.tsx             # Dashboard, Upload, Extraction Review, Findings, Evidence Viewer, Export
+│   │   └── lib/api.ts               # Typed FastAPI client
+│   └── package.json
+├── rules/
+│   └── validation_rules.json        # Versioned deterministic rule definitions
+├── fixtures/
+│   └── synthetic/                   # Synthetic DPR, Schedule, GAD, and BOQ test files
+├── scripts/
+│   ├── generate_fixtures.py         # Generates synthetic test fixtures
+│   ├── setup.sh                     # Reproducible local setup script
+│   └── run_dev.sh                   # Starts FastAPI (:8000) and Next.js (:3000)
+└── .gitignore                       # Keeps restricted NHAI samples, DBs, and caches out of Git
+```
+
+---
+
+## Validation Workflow & Implemented Rules
+
+1. **Upload & Classify:** Group documents per highway project as `dpr_report`, `technical_schedule`, `gad_drawing`, or `boq` (with optional revision tags).
+2. **Parse & Extract:**
+   - Digital PDFs via `PyMuPDF` (text + bounding boxes) and `pdfplumber` (tables).
+   - Excel BOQs via `openpyxl` (cell references, quantities, rates, stated amounts).
+   - GAD drawings via vector text + title-block revision detection, with optional local OCR fallback (`tesseract` / `paddleocr`) if installed.
+   - Optional local LLM fallback via **Ollama** (`qwen2.5:3b`) only on unparsed pages, with strict JSON schema and source-substring verification so ungrounded values are discarded.
+3. **Normalize:** Canonicalizes chainages (`12+450`, `Km 12.450`, `CH 14+200`), converts dimensions (`7500 mm` → `7.5 m`, `2 x 4.0 m` → `8.0 m`), and normalizes structure types (`MNB` → `minor_bridge`, `RCC Box Culvert` → `box_culvert`).
+4. **Validate (`rules/validation_rules.json`):**
+   - `CORE-001` — Cross-document width consistency (`Major` / `Critical`)
+   - `CORE-002` — Cross-document span consistency (`Major` / `Critical`)
+   - `CORE-003` — Missing structure across uploaded core documents (`Major`)
+   - `CORE-004` — Duplicate structure entry within the same document (`Minor`)
+   - `CORE-005` — Uncertain or incomplete extracted parameters (`Advisory`)
+   - `NEXT-001` — BOQ line-item arithmetic (`Quantity × Rate = Amount`, `Major`)
+   - `NEXT-002` — BOQ sheet/grand total arithmetic (`Critical`)
+   - `NEXT-003` — Document revision mismatch across project files (`Minor`)
+   - `ADV-IRC-001` — Disabled by default (`clause_verified: false`) until IRC/MoRTH source, edition, clause, and applicability are verified.
+5. **Review & Export:** Inspect extracted facts, correct parameters and revalidate, accept/reject/flag findings with officer notes, view PDF pages side-by-side, and export a structured **ReportLab** audit PDF or JSON bundle.
+
+---
+
+## Tested Versions & Hardware Baseline
+
+- **OS & Hardware:** Linux, 16 GB RAM, NVIDIA GeForce RTX 2050 (4 GB VRAM)
+- **Runtimes:** Python `3.12.3`, Node.js `v22.23.5`, npm `10.9.9`
+- **Backend Packages:** `fastapi==0.166.0`, `uvicorn==0.56.0`, `pydantic==2.14.4`, `pymupdf==2.2`, `pdfplumber==0.11.11`, `openpyxl==3.1.5`, `reportlab==5.1.3`, `pytest==9.2.0`
+- **Frontend Packages:** `next==15.5.29`, `react==19.3.1`
+- **Optional Local AI:** Ollama with `qwen2.5:3b` (`ollama pull qwen2.5:3b`); deterministic extraction and validation work fully offline without Ollama.
+- **Estimated Additional Cost:** INR 0 (runs 100% locally with no paid APIs or cloud servers).
+
+---
+
+## Setup & Startup
+
+### 1. Install Dependencies & Generate Synthetic Fixtures
+```bash
+chmod +x scripts/setup.sh scripts/run_dev.sh
+./scripts/setup.sh
+```
+
+*(Optional)* If using local Ollama extraction fallback:
+```bash
+ollama pull qwen2.5:3b
+```
+
+### 2. Run Automated Tests & Frontend Build Check
+```bash
+# Backend unit + end-to-end API pipeline tests
+.venv/bin/pytest -v backend/tests/test_pipeline.py
+
+# Frontend TypeScript + Next.js production build check
+cd frontend && npm run build
+```
+
+### 3. Run the Application Locally
+```bash
+./scripts/run_dev.sh
+```
+- **Frontend UI:** `http://localhost:3000`
+- **FastAPI Backend & Docs:** `http://127.0.0.1:8000` (`http://127.0.0.1:8000/docs`)
+
+### Key API Endpoints
+| Method & Path | Purpose |
+|---|---|
+| `GET /api/health` | Check backend, SQLite, Ollama, and OCR status |
+| `POST /api/projects`, `GET /api/projects` | Create and list DPR validation projects |
+| `POST /api/projects/{id}/documents` | Upload and classify DPR, Schedule, GAD, or BOQ files |
+| `POST /api/projects/{id}/process` | Run parsing, normalization, and validation rules |
+| `GET /api/projects/{id}/facts`, `PATCH /api/facts/{fact_id}` | Inspect and correct extracted parameters |
+| `POST /api/projects/{id}/revalidate` | Re-run deterministic rules after fact edits |
+| `GET /api/projects/{id}/findings`, `PATCH /api/findings/{finding_id}/review` | Filter findings and record officer decisions |
+| `GET /api/projects/{id}/export?format=pdf\|json` | Export ReportLab audit PDF or JSON summary |
+
+---
+
+## Privacy & Sample Data Notice
+
+NHAI restricts official hackathon sample DPR documents to hackathon use only. **Do not** commit restricted NHAI documents, real extracted reports, `.env` files, `node_modules/`, `.venv/`, model weights, or local SQLite databases to GitHub or include them in public screenshots/demos. `.gitignore` enforces these exclusions; place any authorized local sample files inside an ignored directory such as `data/nhai_samples/` and use `fixtures/synthetic/` for repository tests and demos.

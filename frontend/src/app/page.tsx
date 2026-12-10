@@ -1,0 +1,942 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  FolderPlus,
+  Layers,
+  Play,
+  RefreshCw,
+  SearchCheck,
+  ShieldAlert,
+  Upload,
+} from "lucide-react";
+import {
+  apiFetch,
+  documentFileUrl,
+  DocumentType,
+  exportReportUrl,
+  ExtractedFact,
+  Finding,
+  Project,
+  ProjectDocument,
+  ReviewStatus,
+  Severity,
+} from "@/lib/api";
+
+type TabId = "dashboard" | "upload" | "facts" | "findings";
+
+const SEVERITY_BADGE: Record<Severity, string> = {
+  Critical: "bg-red-100 text-red-800 border-red-300",
+  Major: "bg-amber-100 text-amber-800 border-amber-300",
+  Minor: "bg-sky-100 text-sky-800 border-sky-300",
+  Advisory: "bg-slate-100 text-slate-700 border-slate-300",
+};
+
+const DOC_TYPE_LABEL: Record<DocumentType, string> = {
+  dpr_report: "DPR Report",
+  technical_schedule: "Technical Schedule",
+  gad_drawing: "GAD / Drawing",
+  boq: "BOQ (Excel)",
+  other: "Other",
+};
+
+export default function HomePage() {
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
+  const [documents, setDocuments] = useState<ProjectDocument[]>([]);
+  const [facts, setFacts] = useState<ExtractedFact[]>([]);
+  const [findings, setFindings] = useState<Finding[]>([]);
+  const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
+  const [activeTab, setActiveTab] = useState<TabId>("dashboard");
+
+  const [newProjName, setNewProjName] = useState("");
+  const [newProjHighway, setNewProjHighway] = useState("NH-48");
+  const [uploadType, setUploadType] = useState<DocumentType>("dpr_report");
+  const [uploadRevision, setUploadRevision] = useState("");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+
+  const [severityFilter, setSeverityFilter] = useState<string>("ALL");
+  const [officerNoteDraft, setOfficerNoteDraft] = useState("");
+  const [editingFact, setEditingFact] = useState<ExtractedFact | null>(null);
+  const [editWidth, setEditWidth] = useState("");
+  const [editSpan, setEditSpan] = useState("");
+  const [editChainage, setEditChainage] = useState("");
+
+  const [busy, setBusy] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadProjects = useCallback(async () => {
+    try {
+      const list = await apiFetch<Project[]>("/api/projects");
+      setProjects(list);
+      if (list.length > 0 && activeProjectId === null) {
+        setActiveProjectId(list[0].id);
+      }
+    } catch (e) {
+      setErrorMsg(
+        e instanceof Error
+          ? `Backend unreachable (${e.message}). Start FastAPI on port 8000.`
+          : "Backend unreachable"
+      );
+    }
+  }, [activeProjectId]);
+
+  const loadProjectDetails = useCallback(async (pid: number) => {
+    try {
+      const [docs, fcts, fnds] = await Promise.all([
+        apiFetch<ProjectDocument[]>(`/api/projects/${pid}/documents`),
+        apiFetch<ExtractedFact[]>(`/api/projects/${pid}/facts`),
+        apiFetch<Finding[]>(`/api/projects/${pid}/findings`),
+      ]);
+      setDocuments(docs);
+      setFacts(fcts);
+      setFindings(fnds);
+      setSelectedFinding((prev) => {
+        if (!fnds.length) return null;
+        if (prev) {
+          const match = fnds.find((f) => f.id === prev.id);
+          if (match) return match;
+        }
+        return fnds[0];
+      });
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "Failed loading project");
+    }
+  }, []);
+
+  useEffect(() => {
+    loadProjects();
+  }, [loadProjects]);
+
+  useEffect(() => {
+    if (activeProjectId !== null) {
+      loadProjectDetails(activeProjectId);
+    }
+  }, [activeProjectId, loadProjectDetails]);
+
+  useEffect(() => {
+    setOfficerNoteDraft(selectedFinding?.officer_note ?? "");
+  }, [selectedFinding]);
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) || null;
+
+  async function handleCreateProject(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newProjName.trim()) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const created = await apiFetch<Project>("/api/projects", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: newProjName.trim(),
+          highway_code: newProjHighway.trim() || "NH",
+          description: "NHAI DPR validation workspace",
+        }),
+      });
+      setNewProjName("");
+      await loadProjects();
+      setActiveProjectId(created.id);
+      setActiveTab("upload");
+      setStatusMsg(`Created project "${created.name}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Create failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUpload(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeProjectId || !uploadFile) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const fd = new FormData();
+      fd.append("doc_type", uploadType);
+      if (uploadRevision.trim()) fd.append("revision", uploadRevision.trim());
+      fd.append("file", uploadFile);
+      await apiFetch<ProjectDocument>(
+        `/api/projects/${activeProjectId}/documents`,
+        { method: "POST", body: fd }
+      );
+      setUploadFile(null);
+      setUploadRevision("");
+      await loadProjectDetails(activeProjectId);
+      await loadProjects();
+      setStatusMsg(`Uploaded ${uploadFile.name}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Upload failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleProcess() {
+    if (!activeProjectId) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<{
+        documents_processed: number;
+        facts_extracted: number;
+        findings_generated: number;
+      }>(`/api/projects/${activeProjectId}/process`, { method: "POST" });
+      await loadProjectDetails(activeProjectId);
+      await loadProjects();
+      setActiveTab("findings");
+      setStatusMsg(
+        `Processed ${res.documents_processed} documents: ${res.facts_extracted} facts extracted, ${res.findings_generated} findings generated.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Processing failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReviewFinding(status: ReviewStatus) {
+    if (!selectedFinding || !activeProjectId) return;
+    setBusy(true);
+    try {
+      const updated = await apiFetch<Finding>(
+        `/api/findings/${selectedFinding.id}/review`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            review_status: status,
+            officer_note: officerNoteDraft,
+          }),
+        }
+      );
+      setFindings((prev) =>
+        prev.map((f) => (f.id === updated.id ? updated : f))
+      );
+      setSelectedFinding(updated);
+      setStatusMsg(`Updated finding #${updated.id} → ${status}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Review failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveFactCorrection(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingFact || !activeProjectId) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/facts/${editingFact.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chainage_raw: editChainage || null,
+          span_raw: editSpan || null,
+          width_raw: editWidth || null,
+          uncertain: false,
+        }),
+      });
+      await apiFetch(`/api/projects/${activeProjectId}/revalidate`, {
+        method: "POST",
+      });
+      setEditingFact(null);
+      await loadProjectDetails(activeProjectId);
+      await loadProjects();
+      setStatusMsg("Saved officer correction and re-ran validation.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Fact update failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const filteredFindings = findings.filter((f) =>
+    severityFilter === "ALL" ? true : f.severity === severityFilter
+  );
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      {/* Header */}
+      <header className="bg-[#0F2942] text-white border-b border-slate-700 px-6 py-4">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <SearchCheck className="w-6 h-6 text-emerald-400" />
+              <h1 className="text-xl font-bold tracking-tight">
+                InfraAudit-AI
+              </h1>
+              <span className="text-xs bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 px-2 py-0.5 rounded">
+                NHAI DPR Validator
+              </span>
+            </div>
+            <p className="text-xs text-slate-300 mt-1">
+              Engineering review assistant — all findings include source
+              evidence and require officer review.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3">
+            {projects.length > 0 && (
+              <select
+                className="bg-slate-800 border border-slate-600 rounded px-3 py-1.5 text-sm"
+                value={activeProjectId ?? ""}
+                onChange={(e) => setActiveProjectId(Number(e.target.value))}
+              >
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.highway_code} — {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {activeProjectId && (
+              <a
+                href={exportReportUrl(activeProjectId, "pdf")}
+                className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium px-3 py-1.5 rounded"
+              >
+                <Download className="w-4 h-4" />
+                Export Audit PDF
+              </a>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Navigation Tabs */}
+      <nav className="bg-white border-b border-slate-200 px-6">
+        <div className="max-w-7xl mx-auto flex gap-6 text-sm font-medium">
+          {[
+            { id: "dashboard", label: "Project Dashboard" },
+            { id: "upload", label: `Upload & Classify (${documents.length})` },
+            { id: "facts", label: `Extraction Review (${facts.length})` },
+            {
+              id: "findings",
+              label: `Validation & Evidence (${findings.length})`,
+            },
+          ].map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setActiveTab(t.id as TabId)}
+              className={`py-3 border-b-2 transition-colors ${
+                activeTab === t.id
+                  ? "border-[#0F2942] text-[#0F2942]"
+                  : "border-transparent text-slate-500 hover:text-slate-800"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </nav>
+
+      {/* Alerts */}
+      <div className="max-w-7xl w-full mx-auto px-6 pt-4 space-y-2">
+        {errorMsg && (
+          <div className="bg-red-50 border border-red-200 text-red-800 px-4 py-2.5 rounded text-sm flex justify-between">
+            <span>{errorMsg}</span>
+            <button
+              onClick={() => setErrorMsg(null)}
+              className="underline text-xs"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+        {statusMsg && (
+          <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 px-4 py-2.5 rounded text-sm flex justify-between">
+            <span>{statusMsg}</span>
+            <button
+              onClick={() => setStatusMsg(null)}
+              className="underline text-xs"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Main Content */}
+      <main className="max-w-7xl w-full mx-auto p-6 flex-1">
+        {/* 1. DASHBOARD */}
+        {activeTab === "dashboard" && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+              <h2 className="font-semibold text-[#0F2942] flex items-center gap-2 mb-4">
+                <FolderPlus className="w-4 h-4" /> Create DPR Project
+              </h2>
+              <form onSubmit={handleCreateProject} className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Project Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g., NH-48 Four-Laning Package II"
+                    value={newProjName}
+                    onChange={(e) => setNewProjName(e.target.value)}
+                    className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Highway / Corridor
+                  </label>
+                  <input
+                    type="text"
+                    value={newProjHighway}
+                    onChange={(e) => setNewProjHighway(e.target.value)}
+                    className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
+                  />
+                </div>
+                <button
+                  disabled={busy}
+                  className="w-full bg-[#0F2942] hover:bg-slate-800 text-white text-sm font-medium py-2 rounded disabled:opacity-50"
+                >
+                  Create Project
+                </button>
+              </form>
+            </div>
+
+            <div className="lg:col-span-2 bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="font-semibold text-[#0F2942]">
+                  {activeProject
+                    ? `${activeProject.highway_code}: ${activeProject.name}`
+                    : "Select or create a project"}
+                </h2>
+                {activeProject && (
+                  <button
+                    onClick={handleProcess}
+                    disabled={busy || documents.length === 0}
+                    className="inline-flex items-center gap-1.5 bg-teal-700 hover:bg-teal-600 text-white text-sm font-medium px-3 py-1.5 rounded disabled:opacity-40"
+                  >
+                    <Play className="w-4 h-4" />
+                    Run Extraction & Validation
+                  </button>
+                )}
+              </div>
+
+              {activeProject ? (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                    <div className="bg-slate-50 border border-slate-200 rounded p-3">
+                      <div className="text-xs text-slate-500">Documents</div>
+                      <div className="text-2xl font-bold text-slate-900">
+                        {documents.length}
+                      </div>
+                    </div>
+                    {(
+                      ["Critical", "Major", "Minor", "Advisory"] as Severity[]
+                    ).map((sev) => (
+                      <div
+                        key={sev}
+                        className="bg-slate-50 border border-slate-200 rounded p-3"
+                      >
+                        <div className="text-xs text-slate-500">{sev}</div>
+                        <div className="text-2xl font-bold text-slate-900">
+                          {activeProject.finding_counts[sev] || 0}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-700 mb-2">
+                      Uploaded Documents
+                    </h3>
+                    {documents.length === 0 ? (
+                      <p className="text-sm text-slate-500">
+                        No documents uploaded yet. Go to Upload & Classify to
+                        add DPR reports, technical schedules, GAD drawings, and
+                        BOQs.
+                      </p>
+                    ) : (
+                      <ul className="divide-y divide-slate-100 border border-slate-200 rounded">
+                        {documents.map((d) => (
+                          <li
+                            key={d.id}
+                            className="px-3 py-2 flex items-center justify-between text-sm"
+                          >
+                            <div className="flex items-center gap-2">
+                              {d.doc_type === "boq" ? (
+                                <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                              ) : (
+                                <FileText className="w-4 h-4 text-sky-700" />
+                              )}
+                              <span className="font-medium">{d.filename}</span>
+                              <span className="text-xs bg-slate-100 px-2 py-0.5 rounded">
+                                {DOC_TYPE_LABEL[d.doc_type]}
+                              </span>
+                              {d.revision && (
+                                <span className="text-xs bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded">
+                                  Rev {d.revision}
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-xs text-slate-500">
+                              {d.status} ({d.page_count}p)
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <p className="text-sm text-slate-500">
+                  Create a project on the left to start validating DPR files.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 2. UPLOAD & CLASSIFY */}
+        {activeTab === "upload" && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+              <h2 className="font-semibold text-[#0F2942] flex items-center gap-2 mb-4">
+                <Upload className="w-4 h-4" /> Upload & Classify Project File
+              </h2>
+              {!activeProjectId ? (
+                <p className="text-sm text-slate-500">
+                  Create or select a project first.
+                </p>
+              ) : (
+                <form onSubmit={handleUpload} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Document Type
+                    </label>
+                    <select
+                      value={uploadType}
+                      onChange={(e) =>
+                        setUploadType(e.target.value as DocumentType)
+                      }
+                      className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
+                    >
+                      <option value="dpr_report">DPR Report (PDF)</option>
+                      <option value="technical_schedule">
+                        Technical Schedule (PDF)
+                      </option>
+                      <option value="gad_drawing">GAD / Drawing (PDF)</option>
+                      <option value="boq">Bill of Quantities (XLSX)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Revision Tag (optional, e.g. R1, R2)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="R1"
+                      value={uploadRevision}
+                      onChange={(e) => setUploadRevision(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Select File
+                    </label>
+                    <input
+                      type="file"
+                      required
+                      accept=".pdf,.xlsx,.xlsm"
+                      onChange={(e) =>
+                        setUploadFile(e.target.files?.[0] ?? null)
+                      }
+                      className="w-full text-sm border border-slate-300 rounded p-2"
+                    />
+                  </div>
+                  <button
+                    disabled={busy || !uploadFile}
+                    className="w-full bg-[#0F2942] hover:bg-slate-800 text-white text-sm font-medium py-2 rounded disabled:opacity-50"
+                  >
+                    Upload Document
+                  </button>
+                </form>
+              )}
+            </div>
+
+            <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="font-semibold text-[#0F2942] flex items-center gap-2">
+                  <Layers className="w-4 h-4" /> Project Document Queue
+                </h2>
+                <button
+                  onClick={handleProcess}
+                  disabled={busy || documents.length === 0}
+                  className="inline-flex items-center gap-1.5 bg-teal-700 hover:bg-teal-600 text-white text-sm font-medium px-3 py-1.5 rounded disabled:opacity-40"
+                >
+                  <Play className="w-4 h-4" />
+                  Process All
+                </button>
+              </div>
+              <ul className="divide-y divide-slate-100">
+                {documents.map((d) => (
+                  <li key={d.id} className="py-2.5 text-sm flex justify-between">
+                    <div>
+                      <div className="font-medium">{d.filename}</div>
+                      <div className="text-xs text-slate-500">
+                        {DOC_TYPE_LABEL[d.doc_type]} •{" "}
+                        {d.revision ? `Rev ${d.revision}` : "No rev"} •{" "}
+                        {d.parse_method || "pending"}
+                      </div>
+                    </div>
+                    <span className="text-xs font-medium text-slate-700 self-center">
+                      {d.status}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
+        {/* 3. EXTRACTION REVIEW */}
+        {activeTab === "facts" && (
+          <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h2 className="font-semibold text-[#0F2942]">
+                  Extracted Structure Parameters
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Inspect normalized chainages, spans, and widths. Correct any
+                  uncertain extraction and re-run validation.
+                </p>
+              </div>
+              <button
+                onClick={handleProcess}
+                disabled={busy || !activeProjectId}
+                className="inline-flex items-center gap-1.5 border border-slate-300 px-3 py-1.5 rounded text-sm hover:bg-slate-50"
+              >
+                <RefreshCw className="w-4 h-4" /> Re-extract All
+              </button>
+            </div>
+
+            {editingFact && (
+              <form
+                onSubmit={handleSaveFactCorrection}
+                className="mb-4 p-4 bg-amber-50 border border-amber-200 rounded grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+              >
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Chainage
+                  </label>
+                  <input
+                    value={editChainage}
+                    onChange={(e) => setEditChainage(e.target.value)}
+                    className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Span (e.g. 20 m)
+                  </label>
+                  <input
+                    value={editSpan}
+                    onChange={(e) => setEditSpan(e.target.value)}
+                    className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Width (e.g. 7.5 m)
+                  </label>
+                  <input
+                    value={editWidth}
+                    onChange={(e) => setEditWidth(e.target.value)}
+                    className="w-full border border-slate-300 rounded px-2 py-1.5 text-sm bg-white"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="submit"
+                    className="bg-[#0F2942] text-white text-sm px-3 py-1.5 rounded"
+                  >
+                    Save & Revalidate
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingFact(null)}
+                    className="border border-slate-300 bg-white text-sm px-3 py-1.5 rounded"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 text-xs text-slate-500 uppercase">
+                    <th className="py-2 pr-3">Document</th>
+                    <th className="py-2 pr-3">ID / Type</th>
+                    <th className="py-2 pr-3">Chainage</th>
+                    <th className="py-2 pr-3">Span</th>
+                    <th className="py-2 pr-3">Width</th>
+                    <th className="py-2 pr-3">Method</th>
+                    <th className="py-2">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {facts.map((f) => (
+                    <tr key={f.id} className={f.uncertain ? "bg-amber-50/40" : ""}>
+                      <td className="py-2 pr-3">
+                        <div className="font-medium">{f.document_name}</div>
+                        <div className="text-xs text-slate-500">
+                          p.{f.page_number}
+                        </div>
+                      </td>
+                      <td className="py-2 pr-3">
+                        <span className="font-medium">
+                          {f.structure_id || "-"}
+                        </span>{" "}
+                        <span className="text-xs text-slate-600">
+                          ({f.structure_type || "unknown"})
+                        </span>
+                      </td>
+                      <td className="py-2 pr-3">{f.chainage_raw || "-"}</td>
+                      <td className="py-2 pr-3">
+                        {f.span_m !== null ? `${f.span_m} m` : "-"}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {f.width_m !== null ? `${f.width_m} m` : "-"}
+                      </td>
+                      <td className="py-2 pr-3 text-xs text-slate-600">
+                        {f.extraction_method}
+                        {f.officer_corrected && (
+                          <span className="ml-1 text-emerald-700 font-medium">
+                            (edited)
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2">
+                        <button
+                          onClick={() => {
+                            setEditingFact(f);
+                            setEditChainage(f.chainage_raw || "");
+                            setEditSpan(f.span_raw || "");
+                            setEditWidth(f.width_raw || "");
+                          }}
+                          className="text-xs text-[#0F2942] underline"
+                        >
+                          Edit
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* 4. VALIDATION RESULTS + SIDE-BY-SIDE EVIDENCE + OFFICER REVIEW */}
+        {activeTab === "findings" && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Findings List */}
+            <div className="lg:col-span-5 bg-white rounded-lg border border-slate-200 p-4 shadow-sm space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="font-semibold text-[#0F2942] flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4" /> Discrepancies
+                </h2>
+                <select
+                  value={severityFilter}
+                  onChange={(e) => setSeverityFilter(e.target.value)}
+                  className="border border-slate-300 rounded px-2 py-1 text-xs"
+                >
+                  <option value="ALL">All Severities</option>
+                  <option value="Critical">Critical</option>
+                  <option value="Major">Major</option>
+                  <option value="Minor">Minor</option>
+                  <option value="Advisory">Advisory</option>
+                </select>
+              </div>
+
+              <div className="space-y-2 max-h-[680px] overflow-y-auto pr-1">
+                {filteredFindings.length === 0 ? (
+                  <p className="text-sm text-slate-500 py-4">
+                    No findings match this filter.
+                  </p>
+                ) : (
+                  filteredFindings.map((f) => (
+                    <button
+                      key={f.id}
+                      onClick={() => setSelectedFinding(f)}
+                      className={`w-full text-left border rounded-md p-3 transition-colors ${
+                        selectedFinding?.id === f.id
+                          ? "border-[#0F2942] bg-slate-50"
+                          : "border-slate-200 hover:bg-slate-50"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <span
+                          className={`text-xs font-semibold px-2 py-0.5 rounded border ${
+                            SEVERITY_BADGE[f.severity]
+                          }`}
+                        >
+                          {f.severity}
+                        </span>
+                        <span className="text-[11px] text-slate-500">
+                          {f.rule_id} • {f.review_status.replace("_", " ")}
+                        </span>
+                      </div>
+                      <div className="text-sm font-semibold text-slate-900">
+                        {f.title}
+                      </div>
+                      <div className="text-xs text-slate-600 line-clamp-2 mt-1">
+                        {f.summary}
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* Evidence Viewer & Officer Review */}
+            <div className="lg:col-span-7 bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+              {!selectedFinding ? (
+                <p className="text-sm text-slate-500">
+                  Select a finding on the left to inspect its source evidence
+                  and record an officer decision.
+                </p>
+              ) : (
+                <div className="space-y-5">
+                  <div>
+                    <div className="flex items-center gap-2 mb-1">
+                      <span
+                        className={`text-xs font-semibold px-2 py-0.5 rounded border ${
+                          SEVERITY_BADGE[selectedFinding.severity]
+                        }`}
+                      >
+                        {selectedFinding.severity}
+                      </span>
+                      <span className="text-xs text-slate-500">
+                        {selectedFinding.category} ({selectedFinding.rule_id})
+                      </span>
+                    </div>
+                    <h3 className="text-lg font-bold text-[#0F2942]">
+                      {selectedFinding.title}
+                    </h3>
+                    <p className="text-sm text-slate-700 mt-1">
+                      {selectedFinding.summary}
+                    </p>
+                    <p className="text-xs text-slate-600 mt-2 bg-slate-50 border border-slate-200 rounded p-2.5">
+                      <strong>Suggested action:</strong>{" "}
+                      {selectedFinding.suggested_action}
+                    </p>
+                  </div>
+
+                  {/* Side-by-Side Evidence Cards */}
+                  <div>
+                    <h4 className="text-sm font-semibold text-[#0F2942] mb-2">
+                      Traceable Source Evidence (Side-by-Side)
+                    </h4>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {selectedFinding.evidence.map((ev, idx) => {
+                        const isPdf = ev.document_name
+                          .toLowerCase()
+                          .endsWith(".pdf");
+                        return (
+                          <div
+                            key={idx}
+                            className="border border-slate-200 rounded p-3 bg-slate-50 flex flex-col gap-2"
+                          >
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-semibold text-slate-800">
+                                {ev.document_name} (p.{ev.page_number})
+                              </span>
+                              {ev.cell_ref && (
+                                <span className="bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded">
+                                  {ev.cell_ref}
+                                </span>
+                              )}
+                            </div>
+                            {(ev.raw_value || ev.normalized_value) && (
+                              <div className="text-xs text-slate-700">
+                                Raw: <code>{ev.raw_value || "-"}</code> →
+                                Normalized:{" "}
+                                <strong>{ev.normalized_value || "-"}</strong>
+                              </div>
+                            )}
+                            <div className="text-xs bg-white border border-slate-200 rounded p-2 text-slate-700 font-mono whitespace-pre-wrap">
+                              {ev.snippet}
+                            </div>
+                            {isPdf && activeProjectId && (
+                              <iframe
+                                title={`${ev.document_name} p.${ev.page_number}`}
+                                src={`${documentFileUrl(
+                                  activeProjectId,
+                                  ev.document_id
+                                )}#page=${ev.page_number}`}
+                                className="w-full h-56 border border-slate-300 rounded bg-white"
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Officer Review */}
+                  <div className="border-t border-slate-200 pt-4 space-y-3">
+                    <h4 className="text-sm font-semibold text-[#0F2942]">
+                      Officer Decision (Status:{" "}
+                      {selectedFinding.review_status.replace("_", " ")})
+                    </h4>
+                    <textarea
+                      rows={2}
+                      placeholder="Add officer observation / verification note..."
+                      value={officerNoteDraft}
+                      onChange={(e) => setOfficerNoteDraft(e.target.value)}
+                      className="w-full border border-slate-300 rounded p-2 text-sm"
+                    />
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        disabled={busy}
+                        onClick={() => handleReviewFinding("accepted")}
+                        className="inline-flex items-center gap-1.5 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-medium px-3 py-1.5 rounded"
+                      >
+                        <CheckCircle2 className="w-4 h-4" /> Accept Finding
+                      </button>
+                      <button
+                        disabled={busy}
+                        onClick={() =>
+                          handleReviewFinding("needs_investigation")
+                        }
+                        className="inline-flex items-center gap-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-medium px-3 py-1.5 rounded"
+                      >
+                        <AlertTriangle className="w-4 h-4" /> Needs
+                        Investigation
+                      </button>
+                      <button
+                        disabled={busy}
+                        onClick={() => handleReviewFinding("rejected")}
+                        className="inline-flex items-center gap-1.5 bg-slate-600 hover:bg-slate-500 text-white text-xs font-medium px-3 py-1.5 rounded"
+                      >
+                        Reject / False Positive
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

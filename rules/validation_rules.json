@@ -1,0 +1,79 @@
+{
+  "version": "1.0.0",
+  "description": "Versioned deterministic validation rules for InfraAudit-AI (NHAI DPR Validator). Technical compliance rules remain disabled unless source, edition, clause, and applicability are explicitly verified.",
+  "rules": [
+    {
+      "rule_id": "CORE-001",
+      "tier": "Core",
+      "name": "Cross-Document Width Consistency",
+      "enabled": true,
+      "tolerance_m": 0.05,
+      "severity_default": "Major",
+      "severity_critical_threshold_m": 0.5
+    },
+    {
+      "rule_id": "CORE-002",
+      "tier": "Core",
+      "name": "Cross-Document Span Consistency",
+      "enabled": true,
+      "tolerance_m": 0.05,
+      "severity_default": "Major",
+      "severity_critical_threshold_m": 1.0
+    },
+    {
+      "rule_id": "CORE-003",
+      "tier": "Core",
+      "name": "Missing Structure Across Core Documents",
+      "enabled": true,
+      "severity_default": "Major"
+    },
+    {
+      "rule_id": "CORE-004",
+      "tier": "Core",
+      "name": "Duplicate Structure Entry Within Document",
+      "enabled": true,
+      "severity_default": "Minor"
+    },
+    {
+      "rule_id": "CORE-005",
+      "tier": "Core",
+      "name": "Uncertain or Incomplete Extracted Parameters",
+      "enabled": true,
+      "severity_default": "Advisory"
+    },
+    {
+      "rule_id": "NEXT-001",
+      "tier": "Next",
+      "name": "BOQ Line Item Arithmetic (Quantity x Rate = Amount)",
+      "enabled": true,
+      "tolerance_inr": 1.0,
+      "severity_default": "Major"
+    },
+    {
+      "rule_id": "NEXT-002",
+      "tier": "Next",
+      "name": "BOQ Section/Grand Total Arithmetic",
+      "enabled": true,
+      "tolerance_inr": 1.0,
+      "severity_default": "Critical"
+    },
+    {
+      "rule_id": "NEXT-003",
+      "tier": "Next",
+      "name": "Document Revision Mismatch",
+      "enabled": true,
+      "severity_default": "Minor"
+    },
+    {
+      "rule_id": "ADV-IRC-001",
+      "tier": "Advanced",
+      "name": "IRC/MoRTH Geometric Standard Check",
+      "enabled": false,
+      "clause_verified": false,
+      "source": "Pending verification against official NHAI/IRC edition",
+      "edition": null,
+      "clause": null,
+      "applicability": "Disabled until source, edition, clause, and applicability are verified by domain engineer."
+    }
+  ]
+}

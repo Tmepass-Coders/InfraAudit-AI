@@ -1,0 +1,530 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import json
+import shutil
+import uuid
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+from .config import EXPORT_DIR, UPLOAD_DIR, ensure_dirs
+from .db import get_conn, init_db, row_to_fact, row_to_finding, utc_now
+from .models import (
+    DocumentOut,
+    DocumentType,
+    ExtractedFactOut,
+    FactPatch,
+    FindingOut,
+    FindingReviewPatch,
+    ProjectCreate,
+    ProjectOut,
+)
+from .parsers.boq_parser import parse_boq_excel
+from .parsers.drawing_parser import parse_drawing_pdf
+from .parsers.ocr_helper import get_ocr_capabilities
+from .parsers.pdf_parser import parse_pdf
+from .services.exporter import export_audit_pdf
+from .services.extractor import check_ollama_status, extract_facts_from_pdf
+from .services.normalizer import normalize_chainage, normalize_length_to_meters, normalize_structure_id, normalize_structure_type
+from .services.validator import run_validation
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    ensure_dirs()
+    init_db()
+    yield
+
+
+app = FastAPI(
+    title="InfraAudit-AI API",
+    description="AI-powered Highway DPR Validator for NHAI Hackathon 8.0",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/health")
+def health() -> dict:
+    init_db()
+    return {
+        "status": "ok",
+        "ollama": check_ollama_status(),
+        "ocr": get_ocr_capabilities(),
+    }
+
+
+@app.post("/api/projects", response_model=ProjectOut)
+def create_project(payload: ProjectCreate) -> ProjectOut:
+    now = utc_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO projects (name, highway_code, description, created_at) VALUES (?, ?, ?, ?)",
+            (payload.name, payload.highway_code, payload.description, now),
+        )
+        project_id = cur.lastrowid
+    return ProjectOut(
+        id=project_id,
+        name=payload.name,
+        highway_code=payload.highway_code,
+        description=payload.description,
+        created_at=now,
+        document_count=0,
+        finding_counts={},
+    )
+
+
+@app.get("/api/projects", response_model=list[ProjectOut])
+def list_projects() -> list[ProjectOut]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM projects ORDER BY id DESC").fetchall()
+        results: list[ProjectOut] = []
+        for r in rows:
+            doc_cnt = conn.execute(
+                "SELECT COUNT(*) FROM documents WHERE project_id = ?", (r["id"],)
+            ).fetchone()[0]
+            sev_rows = conn.execute(
+                "SELECT severity, COUNT(*) AS cnt FROM findings WHERE project_id = ? GROUP BY severity",
+                (r["id"],),
+            ).fetchall()
+            counts = {sr["severity"]: sr["cnt"] for sr in sev_rows}
+            results.append(
+                ProjectOut(
+                    id=r["id"],
+                    name=r["name"],
+                    highway_code=r["highway_code"],
+                    description=r["description"],
+                    created_at=r["created_at"],
+                    document_count=doc_cnt,
+                    finding_counts=counts,
+                )
+            )
+        return results
+
+
+@app.get("/api/projects/{project_id}", response_model=ProjectOut)
+def get_project(project_id: int) -> ProjectOut:
+    with get_conn() as conn:
+        r = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not r:
+            raise HTTPException(status_code=404, detail="Project not found")
+        doc_cnt = conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+        sev_rows = conn.execute(
+            "SELECT severity, COUNT(*) AS cnt FROM findings WHERE project_id = ? GROUP BY severity",
+            (project_id,),
+        ).fetchall()
+        return ProjectOut(
+            id=r["id"],
+            name=r["name"],
+            highway_code=r["highway_code"],
+            description=r["description"],
+            created_at=r["created_at"],
+            document_count=doc_cnt,
+            finding_counts={sr["severity"]: sr["cnt"] for sr in sev_rows},
+        )
+
+
+@app.post("/api/projects/{project_id}/documents", response_model=DocumentOut)
+def upload_document(
+    project_id: int,
+    doc_type: DocumentType = Form(...),
+    revision: Optional[str] = Form(default=None),
+    file: UploadFile = File(...),
+) -> DocumentOut:
+    ensure_dirs()
+    with get_conn() as conn:
+        proj = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+    safe_name = Path(file.filename or "upload.bin").name
+    proj_dir = UPLOAD_DIR / f"project_{project_id}"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    stored_path = proj_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+    with stored_path.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+
+    now = utc_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO documents (project_id, filename, stored_path, doc_type, revision, page_count, status, uploaded_at)
+            VALUES (?, ?, ?, ?, ?, 0, 'uploaded', ?)
+            """,
+            (project_id, safe_name, str(stored_path), doc_type, revision, now),
+        )
+        doc_id = cur.lastrowid
+
+    return DocumentOut(
+        id=doc_id,
+        project_id=project_id,
+        filename=safe_name,
+        doc_type=doc_type,
+        revision=revision,
+        page_count=0,
+        status="uploaded",
+        parse_method=None,
+        uploaded_at=now,
+    )
+
+
+@app.get("/api/projects/{project_id}/documents", response_model=list[DocumentOut])
+def list_documents(project_id: int) -> list[DocumentOut]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM documents WHERE project_id = ? ORDER BY id ASC", (project_id,)
+        ).fetchall()
+    return [
+        DocumentOut(
+            id=r["id"],
+            project_id=r["project_id"],
+            filename=r["filename"],
+            doc_type=r["doc_type"],
+            revision=r["revision"],
+            page_count=r["page_count"],
+            status=r["status"],
+            parse_method=r["parse_method"],
+            uploaded_at=r["uploaded_at"],
+        )
+        for r in rows
+    ]
+
+
+@app.get("/api/projects/{project_id}/documents/{doc_id}/file")
+def download_document(project_id: int, doc_id: int) -> FileResponse:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM documents WHERE id = ? AND project_id = ?", (doc_id, project_id)
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+    path = Path(row["stored_path"])
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Stored file missing")
+    media_type = "application/pdf" if path.suffix.lower() == ".pdf" else "application/octet-stream"
+    return FileResponse(path, media_type=media_type, filename=row["filename"])
+
+
+@app.post("/api/projects/{project_id}/process")
+def process_project(project_id: int) -> dict:
+    with get_conn() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        docs = conn.execute(
+            "SELECT * FROM documents WHERE project_id = ? ORDER BY id ASC", (project_id,)
+        ).fetchall()
+        if not docs:
+            raise HTTPException(status_code=400, detail="Upload at least one document first")
+
+        # Clear previous auto-extracted facts (preserve nothing stale) and previous findings
+        conn.execute("DELETE FROM extracted_facts WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM boq_items WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM findings WHERE project_id = ?", (project_id,))
+
+        now = utc_now()
+        for d in docs:
+            file_path = Path(d["stored_path"])
+            suffix = file_path.suffix.lower()
+            doc_rev = d["revision"]
+
+            if d["doc_type"] == "boq" and suffix in {".xlsx", ".xlsm", ".xltx"}:
+                boq_rows, sheet_cnt = parse_boq_excel(file_path)
+                for item in boq_rows:
+                    conn.execute(
+                        """
+                        INSERT INTO boq_items (
+                            project_id, document_id, sheet_name, row_number, item_code,
+                            description, unit, quantity, rate, stated_amount, computed_amount,
+                            is_total_row, cell_ref, source_snippet, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            project_id,
+                            d["id"],
+                            item.sheet_name,
+                            item.row_number,
+                            item.item_code,
+                            item.description,
+                            item.unit,
+                            item.quantity,
+                            item.rate,
+                            item.stated_amount,
+                            item.computed_amount,
+                            int(item.is_total_row),
+                            item.cell_ref,
+                            item.source_snippet,
+                            now,
+                        ),
+                    )
+                conn.execute(
+                    "UPDATE documents SET page_count = ?, status = 'processed', parse_method = 'openpyxl' WHERE id = ?",
+                    (sheet_cnt, d["id"]),
+                )
+            elif suffix == ".pdf":
+                if d["doc_type"] == "gad_drawing":
+                    parsed, detected_rev = parse_drawing_pdf(file_path)
+                    if not doc_rev and detected_rev:
+                        doc_rev = detected_rev
+                else:
+                    parsed = parse_pdf(file_path)
+
+                facts = extract_facts_from_pdf(parsed, doc_revision=doc_rev)
+                for f in facts:
+                    conn.execute(
+                        """
+                        INSERT INTO extracted_facts (
+                            project_id, document_id, page_number, structure_id, structure_type,
+                            chainage_raw, chainage_m, span_raw, span_m, width_raw, width_m,
+                            revision, confidence, uncertain, extraction_method, source_snippet,
+                            bbox_json, officer_corrected, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                        """,
+                        (
+                            project_id,
+                            d["id"],
+                            f.page_number,
+                            f.structure_id,
+                            f.structure_type,
+                            f.chainage_raw,
+                            f.chainage_m,
+                            f.span_raw,
+                            f.span_m,
+                            f.width_raw,
+                            f.width_m,
+                            f.revision,
+                            f.confidence,
+                            int(f.uncertain),
+                            f.extraction_method,
+                            f.source_snippet,
+                            json.dumps(f.bbox) if f.bbox else None,
+                            now,
+                        ),
+                    )
+                conn.execute(
+                    "UPDATE documents SET page_count = ?, revision = COALESCE(revision, ?), status = 'processed', parse_method = ? WHERE id = ?",
+                    (parsed.page_count, doc_rev, parsed.parse_method, d["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE documents SET status = 'unsupported_format' WHERE id = ?",
+                    (d["id"],),
+                )
+
+        # Reload normalized records and run validation
+        doc_rows = conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()
+        doc_map = {r["id"]: r for r in doc_rows}
+        doc_dicts = [dict(r) for r in doc_rows]
+
+        fact_rows = conn.execute("SELECT * FROM extracted_facts WHERE project_id = ?", (project_id,)).fetchall()
+        facts_list = [row_to_fact(r, doc_map) for r in fact_rows]
+
+        boq_rows_db = conn.execute("SELECT * FROM boq_items WHERE project_id = ?", (project_id,)).fetchall()
+        boq_list = [dict(r) for r in boq_rows_db]
+
+        finding_drafts = run_validation(facts_list, boq_list, doc_dicts)
+        for fd in finding_drafts:
+            conn.execute(
+                """
+                INSERT INTO findings (
+                    project_id, rule_id, category, severity, title, summary,
+                    structure_key, chainage_display, suggested_action, clause_ref,
+                    evidence_json, review_status, officer_note, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', '', ?)
+                """,
+                (
+                    project_id,
+                    fd.rule_id,
+                    fd.category,
+                    fd.severity,
+                    fd.title,
+                    fd.summary,
+                    fd.structure_key,
+                    fd.chainage_display,
+                    fd.suggested_action,
+                    fd.clause_ref,
+                    json.dumps(fd.evidence),
+                    now,
+                ),
+            )
+
+    return {
+        "project_id": project_id,
+        "documents_processed": len(docs),
+        "facts_extracted": len(facts_list),
+        "boq_items_parsed": len(boq_list),
+        "findings_generated": len(finding_drafts),
+    }
+
+
+@app.get("/api/projects/{project_id}/facts", response_model=list[ExtractedFactOut])
+def list_facts(project_id: int) -> list[ExtractedFactOut]:
+    with get_conn() as conn:
+        doc_rows = conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()
+        doc_map = {r["id"]: r for r in doc_rows}
+        fact_rows = conn.execute(
+            "SELECT * FROM extracted_facts WHERE project_id = ? ORDER BY document_id, page_number, id",
+            (project_id,),
+        ).fetchall()
+    return [ExtractedFactOut(**row_to_fact(r, doc_map)) for r in fact_rows]
+
+
+@app.patch("/api/facts/{fact_id}", response_model=ExtractedFactOut)
+def update_fact(fact_id: int, patch: FactPatch) -> ExtractedFactOut:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM extracted_facts WHERE id = ?", (fact_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Extracted fact not found")
+
+        s_id = normalize_structure_id(patch.structure_id) if patch.structure_id is not None else row["structure_id"]
+        s_type = normalize_structure_type(patch.structure_type) if patch.structure_type is not None else row["structure_type"]
+        if patch.chainage_raw is not None:
+            ch_m, ch_canon = normalize_chainage(patch.chainage_raw)
+            ch_raw = ch_canon or patch.chainage_raw
+        else:
+            ch_m, ch_raw = row["chainage_m"], row["chainage_raw"]
+
+        if patch.span_raw is not None:
+            sp_raw = patch.span_raw
+            sp_m = normalize_length_to_meters(sp_raw)
+        else:
+            sp_raw, sp_m = row["span_raw"], row["span_m"]
+
+        if patch.width_raw is not None:
+            wd_raw = patch.width_raw
+            wd_m = normalize_length_to_meters(wd_raw)
+        else:
+            wd_raw, wd_m = row["width_raw"], row["width_m"]
+
+        rev = patch.revision if patch.revision is not None else row["revision"]
+        uncertain = int(patch.uncertain) if patch.uncertain is not None else 0
+
+        conn.execute(
+            """
+            UPDATE extracted_facts
+            SET structure_id = ?, structure_type = ?, chainage_raw = ?, chainage_m = ?,
+                span_raw = ?, span_m = ?, width_raw = ?, width_m = ?, revision = ?,
+                uncertain = ?, officer_corrected = 1
+            WHERE id = ?
+            """,
+            (s_id, s_type, ch_raw, ch_m, sp_raw, sp_m, wd_raw, wd_m, rev, uncertain, fact_id),
+        )
+        updated = conn.execute("SELECT * FROM extracted_facts WHERE id = ?", (fact_id,)).fetchone()
+        doc_rows = conn.execute("SELECT * FROM documents WHERE project_id = ?", (row["project_id"],)).fetchall()
+        doc_map = {r["id"]: r for r in doc_rows}
+    return ExtractedFactOut(**row_to_fact(updated, doc_map))
+
+
+@app.post("/api/projects/{project_id}/revalidate")
+def revalidate_project(project_id: int) -> dict:
+    """Re-run deterministic validation rules after officer corrections to extracted facts."""
+    with get_conn() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        conn.execute("DELETE FROM findings WHERE project_id = ?", (project_id,))
+        doc_rows = conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()
+        doc_map = {r["id"]: r for r in doc_rows}
+        fact_rows = conn.execute("SELECT * FROM extracted_facts WHERE project_id = ?", (project_id,)).fetchall()
+        boq_rows = conn.execute("SELECT * FROM boq_items WHERE project_id = ?", (project_id,)).fetchall()
+
+        facts_list = [row_to_fact(r, doc_map) for r in fact_rows]
+        boq_list = [dict(r) for r in boq_rows]
+        finding_drafts = run_validation(facts_list, boq_list, [dict(r) for r in doc_rows])
+        now = utc_now()
+        for fd in finding_drafts:
+            conn.execute(
+                """
+                INSERT INTO findings (
+                    project_id, rule_id, category, severity, title, summary,
+                    structure_key, chainage_display, suggested_action, clause_ref,
+                    evidence_json, review_status, officer_note, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', '', ?)
+                """,
+                (
+                    project_id,
+                    fd.rule_id,
+                    fd.category,
+                    fd.severity,
+                    fd.title,
+                    fd.summary,
+                    fd.structure_key,
+                    fd.chainage_display,
+                    fd.suggested_action,
+                    fd.clause_ref,
+                    json.dumps(fd.evidence),
+                    now,
+                ),
+            )
+    return {"project_id": project_id, "findings_generated": len(finding_drafts)}
+
+
+@app.get("/api/projects/{project_id}/findings", response_model=list[FindingOut])
+def list_findings(
+    project_id: int,
+    severity: Optional[str] = None,
+    category: Optional[str] = None,
+    review_status: Optional[str] = None,
+) -> list[FindingOut]:
+    query = "SELECT * FROM findings WHERE project_id = ?"
+    params: list = [project_id]
+    if severity:
+        query += " AND severity = ?"
+        params.append(severity)
+    if category:
+        query += " AND category = ?"
+        params.append(category)
+    if review_status:
+        query += " AND review_status = ?"
+        params.append(review_status)
+    query += " ORDER BY CASE severity WHEN 'Critical' THEN 1 WHEN 'Major' THEN 2 WHEN 'Minor' THEN 3 ELSE 4 END, id ASC"
+
+    with get_conn() as conn:
+        rows = conn.execute(query, params).fetchall()
+    return [FindingOut(**row_to_finding(r)) for r in rows]
+
+
+@app.patch("/api/findings/{finding_id}/review", response_model=FindingOut)
+def review_finding(finding_id: int, payload: FindingReviewPatch) -> FindingOut:
+    now = utc_now()
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Finding not found")
+        conn.execute(
+            "UPDATE findings SET review_status = ?, officer_note = ?, reviewed_at = ? WHERE id = ?",
+            (payload.review_status, payload.officer_note, now, finding_id),
+        )
+        updated = conn.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
+    return FindingOut(**row_to_finding(updated))
+
+
+@app.get("/api/projects/{project_id}/export")
+def export_report(project_id: int, format: str = "pdf"):
+    with get_conn() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        docs = [dict(r) for r in conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()]
+        findings = [row_to_finding(r) for r in conn.execute("SELECT * FROM findings WHERE project_id = ?", (project_id,)).fetchall()]
+
+    if format == "json":
+        return {"project": dict(proj), "documents": docs, "findings": findings}
+
+    out_path = EXPORT_DIR / f"audit_report_project_{project_id}.pdf"
+    export_audit_pdf(out_path, dict(proj), docs, findings)
+    return FileResponse(out_path, media_type="application/pdf", filename=out_path.name)
