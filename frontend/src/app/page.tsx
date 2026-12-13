@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -10,13 +11,14 @@ import {
   FileText,
   FolderPlus,
   Layers,
+  LogOut,
   Play,
   RefreshCw,
-  SearchCheck,
   ShieldAlert,
   Sparkles,
   Trash2,
   Upload,
+  UserCheck,
 } from "lucide-react";
 import {
   apiFetch,
@@ -25,8 +27,12 @@ import {
   DocumentType,
   exportReportUrl,
   ExtractedFact,
+  fetchCurrentOfficer,
   Finding,
+  getAuthToken,
   HealthStatus,
+  logoutOfficer,
+  OfficerProfile,
   pagePreviewUrl,
   Project,
   ProjectDocument,
@@ -34,6 +40,12 @@ import {
   RulesManifest,
   Severity,
 } from "@/lib/api";
+import {
+  GovFooter,
+  GovTopBar,
+  HighwaySignboard,
+  NhaiBrandLogo,
+} from "@/components/PortalChrome";
 
 type TabId = "dashboard" | "upload" | "facts" | "findings" | "export";
 
@@ -53,6 +65,10 @@ const DOC_TYPE_LABEL: Record<DocumentType, string> = {
 };
 
 export default function HomePage() {
+  const router = useRouter();
+  const [officer, setOfficer] = useState<OfficerProfile | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [documents, setDocuments] = useState<ProjectDocument[]>([]);
@@ -144,21 +160,33 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
-    loadSystemMeta();
-    loadProjects();
-  }, [loadSystemMeta, loadProjects]);
+    const tok = getAuthToken();
+    if (!tok) {
+      router.replace("/login");
+      return;
+    }
+    fetchCurrentOfficer()
+      .then((profile) => {
+        setOfficer(profile);
+        setAuthReady(true);
+        loadSystemMeta();
+        loadProjects();
+      })
+      .catch(() => {
+        router.replace("/login");
+      });
+  }, [router, loadSystemMeta, loadProjects]);
 
   useEffect(() => {
-    if (activeProjectId !== null) {
+    setDocuments([]);
+    setFacts([]);
+    setBoqItems([]);
+    setFindings([]);
+    setSelectedFinding(null);
+    if (authReady && activeProjectId !== null) {
       loadProjectDetails(activeProjectId);
-    } else {
-      setDocuments([]);
-      setFacts([]);
-      setBoqItems([]);
-      setFindings([]);
-      setSelectedFinding(null);
     }
-  }, [activeProjectId, loadProjectDetails]);
+  }, [authReady, activeProjectId, loadProjectDetails]);
 
   useEffect(() => {
     setOfficerNoteDraft(selectedFinding?.officer_note ?? "");
@@ -379,92 +407,118 @@ export default function HomePage() {
     (f) => f.review_status !== "pending_review"
   ).length;
 
+  async function handleSignOut() {
+    await logoutOfficer();
+    router.replace("/login");
+  }
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#0F2942] flex items-center justify-center text-white text-sm">
+        Verifying NHAI officer session...
+      </div>
+    );
+  }
+
   return (
-    <div className="min-h-screen flex flex-col">
-      {/* Header */}
-      <header className="bg-[#0F2942] text-white border-b border-slate-700 px-6 py-4">
-        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <SearchCheck className="w-6 h-6 text-emerald-400" />
-              <h1 className="text-xl font-bold tracking-tight">
-                InfraAudit-AI
-              </h1>
-              <span className="text-xs bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 px-2 py-0.5 rounded">
-                NHAI DPR Validator
-              </span>
+    <div className="min-h-screen flex flex-col bg-[#EBEFF6]">
+      {/* 3-Tier Sovereign NHAI Header */}
+      <header className="sticky top-0 z-40 w-full bg-white shadow-xs">
+        <GovTopBar />
+
+        <div className="border-b border-[#a5a5ca]/20 px-4 sm:px-6 py-2.5 bg-white">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+            <NhaiBrandLogo />
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {projects.length > 0 && (
+                <select
+                  id="active-project-select"
+                  aria-label="Active DPR Project"
+                  className="bg-white border border-[#0056b8]/50 text-[#333333] rounded-[8.7px] px-3 py-1.5 text-xs sm:text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#0153ab]/30"
+                  value={activeProjectId ?? ""}
+                  onChange={(e) => setActiveProjectId(Number(e.target.value))}
+                >
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.highway_code} — {p.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                onClick={handleLoadDemo}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 border border-[#0056b8] text-[#0056b8] hover:bg-[#EBF4FF] text-xs sm:text-sm font-medium px-3.5 py-1.5 rounded-[8.7px] disabled:opacity-50 transition-colors"
+              >
+                <Sparkles className="w-4 h-4" />
+                Load Synthetic Demo
+              </button>
+              {activeProjectId && (
+                <a
+                  href={exportReportUrl(activeProjectId, "pdf")}
+                  className="inline-flex items-center gap-1.5 bg-[#0056b8] hover:bg-[#0153ab] text-white text-xs sm:text-sm font-medium px-3.5 py-1.5 rounded-[8.7px] transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                  Export PDF
+                </a>
+              )}
+              {officer && (
+                <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
+                  <div className="hidden md:flex items-center gap-1.5 bg-[#EBF4FF] border border-[#CDE1FF] rounded-[8.7px] px-2.5 py-1.5 text-xs">
+                    <UserCheck className="w-3.5 h-3.5 text-[#007a52]" />
+                    <span className="font-semibold text-[#0153ab]">
+                      {officer.full_name}
+                    </span>
+                    <span className="text-[#4B4B4B]">
+                      ({officer.officer_id})
+                    </span>
+                  </div>
+                  <button
+                    onClick={handleSignOut}
+                    title="Sign out"
+                    className="inline-flex items-center gap-1 border border-slate-300 hover:bg-slate-100 text-[#333333] text-xs font-medium px-2.5 py-1.5 rounded-[8.7px]"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Sign Out
+                  </button>
+                </div>
+              )}
             </div>
-            <p className="text-xs text-slate-300 mt-1">
-              Engineering review assistant — all findings include source
-              evidence and require officer review.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            {projects.length > 0 && (
-              <select
-                className="bg-slate-800 border border-slate-600 rounded px-3 py-1.5 text-sm"
-                value={activeProjectId ?? ""}
-                onChange={(e) => setActiveProjectId(Number(e.target.value))}
-              >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.highway_code} — {p.name}
-                  </option>
-                ))}
-              </select>
-            )}
-            <button
-              onClick={handleLoadDemo}
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-500 text-white text-sm font-medium px-3 py-1.5 rounded disabled:opacity-50"
-            >
-              <Sparkles className="w-4 h-4" />
-              Load Synthetic Demo
-            </button>
-            {activeProjectId && (
-              <a
-                href={exportReportUrl(activeProjectId, "pdf")}
-                className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium px-3 py-1.5 rounded"
-              >
-                <Download className="w-4 h-4" />
-                Export PDF
-              </a>
-            )}
           </div>
         </div>
+
+        {/* Centered Navigation Tabs */}
+        <nav className="bg-white border-b border-slate-100 px-4 sm:px-6">
+          <div className="max-w-7xl mx-auto flex items-center justify-center flex-wrap gap-6 sm:gap-8 text-sm sm:text-base">
+            {[
+              { id: "dashboard", label: "Project Dashboard" },
+              { id: "upload", label: `Upload & Classify (${documents.length})` },
+              {
+                id: "facts",
+                label: `Extraction & BOQ (${facts.length + boqItems.length})`,
+              },
+              {
+                id: "findings",
+                label: `Validation & Evidence (${findings.length})`,
+              },
+              { id: "export", label: "Export & Rules" },
+            ].map((t) => (
+              <button
+                key={t.id}
+                onClick={() => setActiveTab(t.id as TabId)}
+                className={`py-2.5 border-b-2 transition-colors ${
+                  activeTab === t.id
+                    ? "border-[#0153ab] text-black font-medium"
+                    : "border-transparent text-gray-700 hover:text-[#0153ab]"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </nav>
       </header>
-
-      {/* Navigation Tabs */}
-      <nav className="bg-white border-b border-slate-200 px-6">
-        <div className="max-w-7xl mx-auto flex flex-wrap gap-6 text-sm font-medium">
-          {[
-            { id: "dashboard", label: "Project Dashboard" },
-            { id: "upload", label: `Upload & Classify (${documents.length})` },
-            {
-              id: "facts",
-              label: `Extraction & BOQ (${facts.length + boqItems.length})`,
-            },
-            {
-              id: "findings",
-              label: `Validation & Evidence (${findings.length})`,
-            },
-            { id: "export", label: "Export & Rules" },
-          ].map((t) => (
-            <button
-              key={t.id}
-              onClick={() => setActiveTab(t.id as TabId)}
-              className={`py-3 border-b-2 transition-colors ${
-                activeTab === t.id
-                  ? "border-[#0F2942] text-[#0F2942]"
-                  : "border-transparent text-slate-500 hover:text-slate-800"
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-      </nav>
 
       {/* Alerts */}
       <div className="max-w-7xl w-full mx-auto px-6 pt-4 space-y-2">
@@ -496,77 +550,86 @@ export default function HomePage() {
       <main className="max-w-7xl w-full mx-auto p-6 flex-1">
         {/* 1. DASHBOARD */}
         {activeTab === "dashboard" && (
-          <div className="space-y-6">
+          <div className="space-y-4">
+            <HighwaySignboard label="Project Overview" variant="blue" />
             {health && (
-              <div className="bg-white rounded-lg border border-slate-200 px-4 py-3 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-3">
+              <div className="bg-white rounded-[14px] border border-slate-200 px-4 py-3 text-xs text-[#4B4B4B] flex flex-wrap items-center justify-between gap-3 shadow-xs">
                 <div className="flex flex-wrap items-center gap-4">
                   <span>
-                    <strong className="text-slate-800">Backend:</strong>{" "}
+                    <strong className="text-[#0153ab]">Backend:</strong>{" "}
                     {health.status.toUpperCase()}
                   </span>
                   <span>
-                    <strong className="text-slate-800">Rules:</strong> v
+                    <strong className="text-[#0153ab]">Rules:</strong> v
                     {health.rules_version}
                   </span>
                   <span>
-                    <strong className="text-slate-800">Local LLM:</strong>{" "}
+                    <strong className="text-[#0153ab]">Local LLM:</strong>{" "}
                     {health.ollama.available
                       ? `Ollama (${health.ollama.model})`
                       : "Deterministic-only (Ollama offline)"}
                   </span>
                   <span>
-                    <strong className="text-slate-800">OCR:</strong>{" "}
+                    <strong className="text-[#0153ab]">OCR:</strong>{" "}
                     {health.ocr.available ? "Ready" : "Digital PDF mode"}
                   </span>
                 </div>
-                <span className="text-emerald-700 font-medium">
+                <span className="text-[#007a52] font-semibold">
                   Local execution • INR 0 API cost
                 </span>
               </div>
             )}
 
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
-                <h2 className="font-semibold text-[#0F2942] flex items-center gap-2 mb-4">
+              <div className="bg-white rounded-[14px] border border-slate-200 p-5 shadow-sm">
+                <h2 className="font-bold text-[#0153ab] flex items-center gap-2 mb-4">
                   <FolderPlus className="w-4 h-4" /> Create DPR Project
                 </h2>
                 <form onSubmit={handleCreateProject} className="space-y-3">
                   <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                    <label
+                      htmlFor="new-project-name"
+                      className="block text-xs font-semibold text-[#4B4B4B] mb-1"
+                    >
                       Project Name
                     </label>
                     <input
+                      id="new-project-name"
                       type="text"
                       required
                       placeholder="e.g., NH-48 Four-Laning Package II"
                       value={newProjName}
                       onChange={(e) => setNewProjName(e.target.value)}
-                      className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                    <label
+                      htmlFor="new-project-highway"
+                      className="block text-xs font-semibold text-[#4B4B4B] mb-1"
+                    >
                       Highway / Corridor
                     </label>
                     <input
+                      id="new-project-highway"
                       type="text"
                       value={newProjHighway}
                       onChange={(e) => setNewProjHighway(e.target.value)}
-                      className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                     />
                   </div>
                   <button
                     disabled={busy}
-                    className="w-full bg-[#0F2942] hover:bg-slate-800 text-white text-sm font-medium py-2 rounded disabled:opacity-50"
+                    className="w-full nhai-tactile-btn text-sm font-semibold py-2.5 rounded-lg disabled:opacity-50"
                   >
                     Create Project
                   </button>
                 </form>
               </div>
 
-              <div className="lg:col-span-2 bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+              <div className="lg:col-span-2 bg-white rounded-[14px] border border-slate-200 p-5 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-                  <h2 className="font-semibold text-[#0F2942]">
+                  <h2 className="font-bold text-[#0153ab]">
                     {activeProject
                       ? `${activeProject.highway_code}: ${activeProject.name}`
                       : "Select, create, or load the synthetic demo project"}
@@ -576,10 +639,10 @@ export default function HomePage() {
                       <button
                         onClick={handleProcess}
                         disabled={busy || documents.length === 0}
-                        className="inline-flex items-center gap-1.5 bg-teal-700 hover:bg-teal-600 text-white text-sm font-medium px-3 py-1.5 rounded disabled:opacity-40"
+                        className="inline-flex items-center gap-1.5 bg-[#007a52] hover:bg-[#006342] text-white text-sm font-medium px-3.5 py-1.5 rounded-lg disabled:opacity-40"
                       >
                         <Play className="w-4 h-4" />
-                        Run Extraction & Validation
+                        Run Extraction &amp; Validation
                       </button>
                       <button
                         onClick={handleDeleteProject}
@@ -689,86 +752,100 @@ export default function HomePage() {
 
         {/* 2. UPLOAD & CLASSIFY */}
         {activeTab === "upload" && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
-              <h2 className="font-semibold text-[#0F2942] flex items-center gap-2 mb-4">
-                <Upload className="w-4 h-4" /> Upload & Classify Project File
-              </h2>
-              {!activeProjectId ? (
-                <p className="text-sm text-slate-500">
-                  Create or select a project first.
-                </p>
-              ) : (
-                <form onSubmit={handleUpload} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Document Type
-                    </label>
-                    <select
-                      value={uploadType}
-                      onChange={(e) =>
-                        setUploadType(e.target.value as DocumentType)
-                      }
-                      className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
-                    >
-                      <option value="dpr_report">DPR Report (PDF)</option>
-                      <option value="technical_schedule">
-                        Technical Schedule (PDF)
-                      </option>
-                      <option value="gad_drawing">GAD / Drawing (PDF)</option>
-                      <option value="boq">Bill of Quantities (XLSX)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Revision Tag (optional, e.g. R1, R2)
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="R1"
-                      value={uploadRevision}
-                      onChange={(e) => setUploadRevision(e.target.value)}
-                      className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Select File
-                    </label>
-                    <input
-                      type="file"
-                      required
-                      accept=".pdf,.xlsx,.xlsm"
-                      onChange={(e) =>
-                        setUploadFile(e.target.files?.[0] ?? null)
-                      }
-                      className="w-full text-sm border border-slate-300 rounded p-2"
-                    />
-                  </div>
-                  <button
-                    disabled={busy || !uploadFile}
-                    className="w-full bg-[#0F2942] hover:bg-slate-800 text-white text-sm font-medium py-2 rounded disabled:opacity-50"
-                  >
-                    Upload Document
-                  </button>
-                </form>
-              )}
-            </div>
-
-            <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
-              <div className="flex items-center justify-between mb-4">
-                <h2 className="font-semibold text-[#0F2942] flex items-center gap-2">
-                  <Layers className="w-4 h-4" /> Project Document Queue
+          <div className="space-y-4">
+            <HighwaySignboard label="Upload & Classify" variant="blue" />
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="bg-white rounded-[14px] border border-slate-200 p-5 shadow-sm">
+                <h2 className="font-bold text-[#0153ab] flex items-center gap-2 mb-4">
+                  <Upload className="w-4 h-4" /> Upload &amp; Classify Project File
                 </h2>
-                <button
-                  onClick={handleProcess}
-                  disabled={busy || documents.length === 0}
-                  className="inline-flex items-center gap-1.5 bg-teal-700 hover:bg-teal-600 text-white text-sm font-medium px-3 py-1.5 rounded disabled:opacity-40"
-                >
-                  <Play className="w-4 h-4" />
-                  Process All
-                </button>
+                {!activeProjectId ? (
+                  <p className="text-sm text-slate-500">
+                    Create or select a project first.
+                  </p>
+                ) : (
+                  <form onSubmit={handleUpload} className="space-y-4">
+                    <div>
+                      <label
+                        htmlFor="upload-doc-type"
+                        className="block text-xs font-semibold text-[#4B4B4B] mb-1"
+                      >
+                        Document Type
+                      </label>
+                      <select
+                        id="upload-doc-type"
+                        value={uploadType}
+                        onChange={(e) =>
+                          setUploadType(e.target.value as DocumentType)
+                        }
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                      >
+                        <option value="dpr_report">DPR Report (PDF)</option>
+                        <option value="technical_schedule">
+                          Technical Schedule (PDF)
+                        </option>
+                        <option value="gad_drawing">GAD / Drawing (PDF)</option>
+                        <option value="boq">Bill of Quantities (XLSX)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="upload-revision"
+                        className="block text-xs font-semibold text-[#4B4B4B] mb-1"
+                      >
+                        Revision Tag (optional, e.g. R1, R2)
+                      </label>
+                      <input
+                        id="upload-revision"
+                        type="text"
+                        placeholder="R1"
+                        value={uploadRevision}
+                        onChange={(e) => setUploadRevision(e.target.value)}
+                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="upload-file-input"
+                        className="block text-xs font-semibold text-[#4B4B4B] mb-1"
+                      >
+                        Select File
+                      </label>
+                      <input
+                        id="upload-file-input"
+                        type="file"
+                        required
+                        accept=".pdf,.xlsx,.xlsm"
+                        onChange={(e) =>
+                          setUploadFile(e.target.files?.[0] ?? null)
+                        }
+                        className="w-full text-sm border border-slate-300 rounded-lg p-2"
+                      />
+                    </div>
+                    <button
+                      disabled={busy || !uploadFile}
+                      className="w-full nhai-tactile-btn text-sm font-semibold py-2.5 rounded-lg disabled:opacity-50"
+                    >
+                      Upload Document
+                    </button>
+                  </form>
+                )}
               </div>
+
+              <div className="bg-white rounded-[14px] border border-slate-200 p-5 shadow-sm">
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="font-bold text-[#0153ab] flex items-center gap-2">
+                    <Layers className="w-4 h-4" /> Project Document Queue
+                  </h2>
+                  <button
+                    onClick={handleProcess}
+                    disabled={busy || documents.length === 0}
+                    className="inline-flex items-center gap-1.5 bg-[#007a52] hover:bg-[#006342] text-white text-sm font-medium px-3.5 py-1.5 rounded-lg disabled:opacity-40"
+                  >
+                    <Play className="w-4 h-4" />
+                    Process All
+                  </button>
+                </div>
               <ul className="divide-y divide-slate-100">
                 {documents.map((d) => (
                   <li
@@ -801,15 +878,17 @@ export default function HomePage() {
               </ul>
             </div>
           </div>
+          </div>
         )}
 
         {/* 3. EXTRACTION REVIEW + BOQ INSPECTOR */}
         {activeTab === "facts" && (
-          <div className="space-y-6">
-            <div className="bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
+          <div className="space-y-4">
+            <HighwaySignboard label="Extracted Parameters & BOQ" variant="blue" />
+            <div className="bg-white rounded-[14px] border border-slate-200 p-5 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                 <div>
-                  <h2 className="font-semibold text-[#0F2942]">
+                  <h2 className="font-bold text-[#0153ab]">
                     Extracted Structure Parameters
                   </h2>
                   <p className="text-xs text-slate-500">
@@ -1049,60 +1128,76 @@ export default function HomePage() {
 
         {/* 4. VALIDATION RESULTS + SIDE-BY-SIDE EVIDENCE + OFFICER REVIEW */}
         {activeTab === "findings" && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Findings List */}
-            <div className="lg:col-span-5 bg-white rounded-lg border border-slate-200 p-4 shadow-sm space-y-3">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <h2 className="font-semibold text-[#0F2942] flex items-center gap-2">
-                    <ShieldAlert className="w-4 h-4" /> Discrepancies (
-                    {filteredFindings.length})
-                  </h2>
-                  <select
-                    value={severityFilter}
-                    onChange={(e) => setSeverityFilter(e.target.value)}
-                    className="border border-slate-300 rounded px-2 py-1 text-xs"
-                  >
-                    <option value="ALL">All Severities</option>
-                    <option value="Critical">Critical</option>
-                    <option value="Major">Major</option>
-                    <option value="Minor">Minor</option>
-                    <option value="Advisory">Advisory</option>
-                  </select>
+          <div className="space-y-4">
+            <div className="flex justify-end">
+              <HighwaySignboard
+                label="Validation & Evidence"
+                variant="green"
+                direction="left"
+              />
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Findings List */}
+              <div className="lg:col-span-5 bg-white rounded-[14px] border border-slate-200 p-4 shadow-sm space-y-3">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h2 className="font-bold text-[#0153ab] flex items-center gap-2">
+                      <ShieldAlert className="w-4 h-4" /> Discrepancies (
+                      {filteredFindings.length})
+                    </h2>
+                    <select
+                      id="severity-filter"
+                      aria-label="Filter by severity"
+                      value={severityFilter}
+                      onChange={(e) => setSeverityFilter(e.target.value)}
+                      className="border border-slate-300 rounded px-2 py-1 text-xs"
+                    >
+                      <option value="ALL">All Severities</option>
+                      <option value="Critical">Critical</option>
+                      <option value="Major">Major</option>
+                      <option value="Minor">Minor</option>
+                      <option value="Advisory">Advisory</option>
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <select
+                      id="category-filter"
+                      aria-label="Filter by category"
+                      value={categoryFilter}
+                      onChange={(e) => setCategoryFilter(e.target.value)}
+                      className="border border-slate-300 rounded px-2 py-1 text-xs"
+                    >
+                      <option value="ALL">All Categories</option>
+                      {categories.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      id="review-status-filter"
+                      aria-label="Filter by review status"
+                      value={reviewFilter}
+                      onChange={(e) => setReviewFilter(e.target.value)}
+                      className="border border-slate-300 rounded px-2 py-1 text-xs"
+                    >
+                      <option value="ALL">All Statuses</option>
+                      <option value="pending_review">Pending</option>
+                      <option value="accepted">Accepted</option>
+                      <option value="needs_investigation">Investigate</option>
+                      <option value="rejected">Rejected</option>
+                    </select>
+                    <input
+                      id="structure-filter"
+                      aria-label="Filter by structure or chainage"
+                      type="text"
+                      placeholder="Structure / km..."
+                      value={structureFilter}
+                      onChange={(e) => setStructureFilter(e.target.value)}
+                      className="border border-slate-300 rounded px-2 py-1 text-xs"
+                    />
+                  </div>
                 </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <select
-                    value={categoryFilter}
-                    onChange={(e) => setCategoryFilter(e.target.value)}
-                    className="border border-slate-300 rounded px-2 py-1 text-xs"
-                  >
-                    <option value="ALL">All Categories</option>
-                    {categories.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={reviewFilter}
-                    onChange={(e) => setReviewFilter(e.target.value)}
-                    className="border border-slate-300 rounded px-2 py-1 text-xs"
-                  >
-                    <option value="ALL">All Statuses</option>
-                    <option value="pending_review">Pending</option>
-                    <option value="accepted">Accepted</option>
-                    <option value="needs_investigation">Investigate</option>
-                    <option value="rejected">Rejected</option>
-                  </select>
-                  <input
-                    type="text"
-                    placeholder="Structure / km..."
-                    value={structureFilter}
-                    onChange={(e) => setStructureFilter(e.target.value)}
-                    className="border border-slate-300 rounded px-2 py-1 text-xs"
-                  />
-                </div>
-              </div>
 
               <div className="space-y-2 max-h-[680px] overflow-y-auto pr-1">
                 {filteredFindings.length === 0 ? (
@@ -1146,7 +1241,7 @@ export default function HomePage() {
 
             {/* Evidence Viewer & Officer Review */}
             <div className="lg:col-span-7 bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
-              {!selectedFinding ? (
+              {!selectedFinding || selectedFinding.project_id !== activeProjectId ? (
                 <p className="text-sm text-slate-500">
                   Select a finding on the left to inspect its source evidence
                   and record an officer decision.
@@ -1255,27 +1350,34 @@ export default function HomePage() {
                         Officer Decision (Status:{" "}
                         {selectedFinding.review_status.replace("_", " ")})
                       </h4>
-                      {selectedFinding.reviewed_at && (
+                      {(selectedFinding.reviewed_by ||
+                        selectedFinding.reviewed_at) && (
                         <span className="text-xs text-slate-500">
-                          Reviewed:{" "}
-                          {new Date(
-                            selectedFinding.reviewed_at
-                          ).toLocaleString()}
+                          {selectedFinding.reviewed_by
+                            ? `${selectedFinding.reviewed_by} • `
+                            : ""}
+                          {selectedFinding.reviewed_at
+                            ? new Date(
+                                selectedFinding.reviewed_at
+                              ).toLocaleString()
+                            : ""}
                         </span>
                       )}
                     </div>
                     <textarea
+                      id="officer-review-note"
+                      aria-label="Officer review note"
                       rows={2}
                       placeholder="Add officer observation / verification note..."
                       value={officerNoteDraft}
                       onChange={(e) => setOfficerNoteDraft(e.target.value)}
-                      className="w-full border border-slate-300 rounded p-2 text-sm"
+                      className="w-full border border-slate-300 rounded-lg p-2.5 text-sm"
                     />
                     <div className="flex flex-wrap gap-2">
                       <button
                         disabled={busy}
                         onClick={() => handleReviewFinding("accepted")}
-                        className="inline-flex items-center gap-1.5 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-medium px-3 py-1.5 rounded"
+                        className="inline-flex items-center gap-1.5 bg-[#007a52] hover:bg-[#006342] text-white text-xs font-semibold px-3.5 py-2 rounded-lg"
                       >
                         <CheckCircle2 className="w-4 h-4" /> Accept Finding
                       </button>
@@ -1284,7 +1386,7 @@ export default function HomePage() {
                         onClick={() =>
                           handleReviewFinding("needs_investigation")
                         }
-                        className="inline-flex items-center gap-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-medium px-3 py-1.5 rounded"
+                        className="inline-flex items-center gap-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold px-3.5 py-2 rounded-lg"
                       >
                         <AlertTriangle className="w-4 h-4" /> Needs
                         Investigation
@@ -1292,7 +1394,7 @@ export default function HomePage() {
                       <button
                         disabled={busy}
                         onClick={() => handleReviewFinding("rejected")}
-                        className="inline-flex items-center gap-1.5 bg-slate-600 hover:bg-slate-500 text-white text-xs font-medium px-3 py-1.5 rounded"
+                        className="inline-flex items-center gap-1.5 bg-slate-600 hover:bg-slate-500 text-white text-xs font-semibold px-3.5 py-2 rounded-lg"
                       >
                         Reject / False Positive
                       </button>
@@ -1302,15 +1404,18 @@ export default function HomePage() {
               )}
             </div>
           </div>
+          </div>
         )}
 
         {/* 5. EXPORT & RULES */}
         {activeTab === "export" && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <div className="lg:col-span-5 bg-white rounded-lg border border-slate-200 p-5 shadow-sm space-y-4">
-              <h2 className="font-semibold text-[#0F2942]">
-                Audit Report Export
-              </h2>
+          <div className="space-y-4">
+            <HighwaySignboard label="Audit Export & Rules" variant="blue" />
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-5 bg-white rounded-[14px] border border-slate-200 p-5 shadow-sm space-y-4">
+                <h2 className="font-bold text-[#0153ab]">
+                  Audit Report Export
+                </h2>
               {!activeProject ? (
                 <p className="text-sm text-slate-500">
                   Select a project to export its audit report.
@@ -1355,9 +1460,9 @@ export default function HomePage() {
               )}
             </div>
 
-            <div className="lg:col-span-7 bg-white rounded-lg border border-slate-200 p-5 shadow-sm">
-              <h2 className="font-semibold text-[#0F2942] mb-1">
-                Versioned Validation & Compliance Rules (
+            <div className="lg:col-span-7 bg-white rounded-[14px] border border-slate-200 p-5 shadow-sm">
+              <h2 className="font-bold text-[#0153ab] mb-1">
+                Versioned Validation &amp; Compliance Rules (
                 {rulesManifest ? `v${rulesManifest.version}` : "..."})
               </h2>
               <p className="text-xs text-slate-500 mb-4">
@@ -1393,8 +1498,10 @@ export default function HomePage() {
               </div>
             </div>
           </div>
+          </div>
         )}
       </main>
+      <GovFooter />
     </div>
   );
 }

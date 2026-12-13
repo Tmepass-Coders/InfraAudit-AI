@@ -55,8 +55,56 @@ def test_normalizers():
     assert normalize_structure_type("RCC Box Culvert") == "box_culvert"
 
 
+def _login_demo(client: TestClient) -> dict[str, str]:
+    resp = client.post(
+        "/api/auth/login",
+        json={"officer_id": "NHAI-OFF-001", "password": "nhai-demo-2026"},
+    )
+    assert resp.status_code == 200
+    token = resp.json()["token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_officer_auth_flow(isolated_env):
+    client, _ = isolated_env
+
+    # Unauthenticated access to protected routes must fail
+    assert client.get("/api/projects").status_code == 401
+    assert client.get("/api/auth/me").status_code == 401
+
+    # Demo officer login
+    bad = client.post("/api/auth/login", json={"officer_id": "NHAI-OFF-001", "password": "wrong"})
+    assert bad.status_code == 401
+
+    headers = _login_demo(client)
+    me = client.get("/api/auth/me", headers=headers)
+    assert me.status_code == 200
+    assert me.json()["officer_id"] == "NHAI-OFF-001"
+
+    # Register a new officer
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "officer_id": "NHAI-OFF-009",
+            "full_name": "R. Verma",
+            "designation": "Project Director",
+            "region": "RO Jaipur",
+            "password": "secure-password-1",
+        },
+    )
+    assert reg.status_code == 200
+    reg_token = reg.json()["token"]
+    assert reg.json()["officer"]["officer_id"] == "NHAI-OFF-009"
+
+    # Logout invalidates token
+    assert client.post("/api/auth/logout", headers={"Authorization": f"Bearer {reg_token}"}).status_code == 200
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {reg_token}"}).status_code == 401
+
+
 def test_end_to_end_pipeline(isolated_env):
     client, fixtures_dir = isolated_env
+    headers = _login_demo(client)
+    token = headers["Authorization"].split(" ", 1)[1]
 
     health = client.get("/api/health")
     assert health.status_code == 200
@@ -64,6 +112,7 @@ def test_end_to_end_pipeline(isolated_env):
 
     proj_resp = client.post(
         "/api/projects",
+        headers=headers,
         json={"name": "NH-48 Synthetic Validation", "highway_code": "NH-48", "description": "Day 1 test"},
     )
     assert proj_resp.status_code == 200
@@ -82,19 +131,20 @@ def test_end_to_end_pipeline(isolated_env):
                 data["revision"] = rev
             resp = client.post(
                 f"/api/projects/{project_id}/documents",
+                headers=headers,
                 data=data,
                 files={"file": (path.name, fh, "application/octet-stream")},
             )
             assert resp.status_code == 200
 
-    proc = client.post(f"/api/projects/{project_id}/process")
+    proc = client.post(f"/api/projects/{project_id}/process", headers=headers)
     assert proc.status_code == 200
     proc_json = proc.json()
     assert proc_json["documents_processed"] == 4
     assert proc_json["facts_extracted"] >= 5
     assert proc_json["boq_items_parsed"] == 3
 
-    findings = client.get(f"/api/projects/{project_id}/findings").json()
+    findings = client.get(f"/api/projects/{project_id}/findings", headers=headers).json()
     rule_ids = {f["rule_id"] for f in findings}
 
     # Width mismatch (7.5 m vs 7.0 m), missing VUP-01 in schedule, duplicate BC-01, BOQ line + total, revision R1 vs R2
@@ -107,44 +157,46 @@ def test_end_to_end_pipeline(isolated_env):
     # Unverified IRC rule must stay disabled
     assert "ADV-IRC-001" not in rule_ids
 
-    # Officer review update
+    # Officer review update records reviewed_by
     first_finding_id = findings[0]["id"]
     rev_resp = client.patch(
         f"/api/findings/{first_finding_id}/review",
+        headers=headers,
         json={"review_status": "accepted", "officer_note": "Confirmed width discrepancy with design wing."},
     )
     assert rev_resp.status_code == 200
     assert rev_resp.json()["review_status"] == "accepted"
+    assert "NHAI-OFF-001" in (rev_resp.json()["reviewed_by"] or "")
 
     # Officer corrects a fact and revalidates
-    facts = client.get(f"/api/projects/{project_id}/facts").json()
+    facts = client.get(f"/api/projects/{project_id}/facts", headers=headers).json()
     sched_mnb = [f for f in facts if f["doc_type"] == "technical_schedule" and f["structure_id"] == "MNB-01"][0]
-    patch_resp = client.patch(f"/api/facts/{sched_mnb['id']}", json={"width_raw": "7.5 m"})
+    patch_resp = client.patch(f"/api/facts/{sched_mnb['id']}", headers=headers, json={"width_raw": "7.5 m"})
     assert patch_resp.status_code == 200
     assert patch_resp.json()["width_m"] == 7.5
     assert patch_resp.json()["officer_corrected"] is True
 
-    reval = client.post(f"/api/projects/{project_id}/revalidate")
+    reval = client.post(f"/api/projects/{project_id}/revalidate", headers=headers)
     assert reval.status_code == 200
-    updated_findings = client.get(f"/api/projects/{project_id}/findings").json()
+    updated_findings = client.get(f"/api/projects/{project_id}/findings", headers=headers).json()
     assert "CORE-001" not in {f["rule_id"] for f in updated_findings}
 
-    # Export PDF report
-    pdf_resp = client.get(f"/api/projects/{project_id}/export?format=pdf")
+    # Export PDF report using ?token= query auth (browser download flow)
+    pdf_resp = client.get(f"/api/projects/{project_id}/export?format=pdf&token={token}")
     assert pdf_resp.status_code == 200
     assert pdf_resp.content[:4] == b"%PDF"
 
-    # Highlighted PNG page preview
-    docs = client.get(f"/api/projects/{project_id}/documents").json()
+    # Highlighted PNG page preview using ?token= query auth (browser <img> flow)
+    docs = client.get(f"/api/projects/{project_id}/documents", headers=headers).json()
     dpr_doc = [d for d in docs if d["doc_type"] == "dpr_report"][0]
     prev_resp = client.get(
-        f"/api/projects/{project_id}/documents/{dpr_doc['id']}/pages/1/preview?x0=50&y0=50&x1=300&y1=150"
+        f"/api/projects/{project_id}/documents/{dpr_doc['id']}/pages/1/preview?x0=50&y0=50&x1=300&y1=150&token={token}"
     )
     assert prev_resp.status_code == 200
     assert prev_resp.content[:8] == b"\x89PNG\r\n\x1a\n"
 
     # BOQ inspector & rules manifest
-    boq_resp = client.get(f"/api/projects/{project_id}/boq")
+    boq_resp = client.get(f"/api/projects/{project_id}/boq", headers=headers)
     assert boq_resp.status_code == 200
     boq_items = boq_resp.json()
     assert len(boq_items) == 3
@@ -155,14 +207,15 @@ def test_end_to_end_pipeline(isolated_env):
     assert rules_resp.json()["version"] == "1.0.0"
 
     # Delete document & project cleanup
-    del_doc = client.delete(f"/api/projects/{project_id}/documents/{dpr_doc['id']}")
+    del_doc = client.delete(f"/api/projects/{project_id}/documents/{dpr_doc['id']}", headers=headers)
     assert del_doc.status_code == 200
-    del_proj = client.delete(f"/api/projects/{project_id}")
+    del_proj = client.delete(f"/api/projects/{project_id}", headers=headers)
     assert del_proj.status_code == 200
 
 
 def test_demo_loader(isolated_env, monkeypatch: pytest.MonkeyPatch):
     client, fixtures_dir = isolated_env
+    headers = _login_demo(client)
     from app import main
 
     monkeypatch.setattr(main, "BASE_DIR", fixtures_dir.parent)
@@ -173,7 +226,7 @@ def test_demo_loader(isolated_env, monkeypatch: pytest.MonkeyPatch):
         if f.is_file():
             (expected_dir / f.name).write_bytes(f.read_bytes())
 
-    resp = client.post("/api/demo/load")
+    resp = client.post("/api/demo/load", headers=headers)
     assert resp.status_code == 200
     body = resp.json()
     assert body["documents_processed"] == 4

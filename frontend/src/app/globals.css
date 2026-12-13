@@ -1,12 +1,39 @@
 @import "tailwindcss";
 
 :root {
-  --bg: #f4f6f9;
-  --ink: #0f2942;
+  --gov-blue: #0056b8;
+  --nhai-dark-blue: #0153ab;
+  --nhai-hero-start: #0668d2;
+  --nhai-canvas: #ebeff6;
+  --nhai-band: #cfdbec;
+  --nhai-green: #007a52;
+  --nhai-yellow: #ffd100;
 }
 
 body {
-  background-color: var(--bg);
-  color: #0f172a;
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background-color: var(--nhai-canvas);
+  color: #333333;
+  font-family: "Inter", "Noto Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.nhai-tactile-btn {
+  background-color: #0153ab;
+  color: #ffffff;
+  box-shadow:
+    0 0 0 1px #002350,
+    0 1.091px 1.091px 0 #cde1ff,
+    0 2.45px 3.127px 0 #cde1ff,
+    inset 0 1px 1px 0 #609ef1,
+    inset 0 -1px 0.364px 0 #00326e,
+    inset 0 1px 4px -2.182px #ebeff6;
+}
+
+.nhai-tactile-btn:hover:not(:disabled) {
+  background-color: #004796;
+}
+
+.nhai-vrn-ring {
+  box-shadow:
+    0 1px 1.5px 0 #3073d4,
+    0 0 0 1px #0153ab;
 }

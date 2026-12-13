@@ -1,6 +1,9 @@
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
 
+const TOKEN_KEY = "infraaudit_token";
+const OFFICER_KEY = "infraaudit_officer";
+
 export type DocumentType =
   | "dpr_report"
   | "technical_schedule"
@@ -14,6 +17,20 @@ export type ReviewStatus =
   | "accepted"
   | "rejected"
   | "needs_investigation";
+
+export interface OfficerProfile {
+  id: number;
+  officer_id: string;
+  full_name: string;
+  designation: string;
+  region: string;
+  created_at: string;
+}
+
+export interface AuthResponse {
+  token: string;
+  officer: OfficerProfile;
+}
 
 export interface Project {
   id: number;
@@ -88,6 +105,7 @@ export interface Finding {
   evidence: EvidenceItem[];
   review_status: ReviewStatus;
   officer_note: string;
+  reviewed_by: string | null;
   reviewed_at: string | null;
   created_at: string;
 }
@@ -131,30 +149,121 @@ export interface RulesManifest {
 export interface HealthStatus {
   status: string;
   rules_version: string;
-  ollama: { available: boolean; model: string; model_pulled?: boolean; reason?: string };
+  ollama: {
+    available: boolean;
+    model: string;
+    model_pulled?: boolean;
+    reason?: string;
+  };
   ocr: { available: boolean; tesseract_bin?: boolean; paddleocr?: boolean };
+}
+
+export function getAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return window.localStorage.getItem(TOKEN_KEY);
+}
+
+export function getStoredOfficer(): OfficerProfile | null {
+  if (typeof window === "undefined") return null;
+  const raw = window.localStorage.getItem(OFFICER_KEY);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as OfficerProfile;
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthSession(auth: AuthResponse): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem(TOKEN_KEY, auth.token);
+  window.localStorage.setItem(OFFICER_KEY, JSON.stringify(auth.officer));
+}
+
+export function clearAuthSession(): void {
+  if (typeof window === "undefined") return;
+  window.localStorage.removeItem(TOKEN_KEY);
+  window.localStorage.removeItem(OFFICER_KEY);
 }
 
 export async function apiFetch<T>(
   path: string,
   options?: RequestInit
 ): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, options);
+  const token = getAuthToken();
+  const headers = new Headers(options?.headers);
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+  });
+  if (res.status === 401) {
+    clearAuthSession();
+  }
   if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(detail || `Request failed: ${res.status}`);
+    let message = `Request failed (${res.status})`;
+    try {
+      const data = (await res.json()) as { detail?: string };
+      if (data?.detail) message = data.detail;
+    } catch {
+      const text = await res.text();
+      if (text) message = text;
+    }
+    throw new Error(message);
   }
   return res.json() as Promise<T>;
 }
 
-export function documentFileUrl(projectId: number, docId: number): string {
-  return `${API_BASE}/api/projects/${projectId}/documents/${docId}/file`;
+export async function loginOfficer(
+  officer_id: string,
+  password: string
+): Promise<AuthResponse> {
+  const auth = await apiFetch<AuthResponse>("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ officer_id, password }),
+  });
+  setAuthSession(auth);
+  return auth;
 }
 
-export function pagePreviewUrl(
-  projectId: number,
-  ev: EvidenceItem
-): string {
+export async function registerOfficer(payload: {
+  officer_id: string;
+  full_name: string;
+  designation: string;
+  region: string;
+  password: string;
+}): Promise<AuthResponse> {
+  const auth = await apiFetch<AuthResponse>("/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  setAuthSession(auth);
+  return auth;
+}
+
+export async function fetchCurrentOfficer(): Promise<OfficerProfile> {
+  return apiFetch<OfficerProfile>("/api/auth/me");
+}
+
+export async function logoutOfficer(): Promise<void> {
+  try {
+    await apiFetch("/api/auth/logout", { method: "POST" });
+  } finally {
+    clearAuthSession();
+  }
+}
+
+export function documentFileUrl(projectId: number, docId: number): string {
+  const tok = getAuthToken();
+  const qs = tok ? `?token=${encodeURIComponent(tok)}` : "";
+  return `${API_BASE}/api/projects/${projectId}/documents/${docId}/file${qs}`;
+}
+
+export function pagePreviewUrl(projectId: number, ev: EvidenceItem): string {
   const params = new URLSearchParams();
   if (ev.bbox) {
     params.set("x0", String(ev.bbox.x0));
@@ -164,6 +273,8 @@ export function pagePreviewUrl(
   } else if (ev.snippet) {
     params.set("q", ev.snippet.slice(0, 80));
   }
+  const tok = getAuthToken();
+  if (tok) params.set("token", tok);
   const qs = params.toString();
   return `${API_BASE}/api/projects/${projectId}/documents/${ev.document_id}/pages/${ev.page_number}/preview${qs ? `?${qs}` : ""}`;
 }
@@ -172,5 +283,8 @@ export function exportReportUrl(
   projectId: number,
   format: "pdf" | "json" = "pdf"
 ): string {
-  return `${API_BASE}/api/projects/${projectId}/export?format=${format}`;
+  const params = new URLSearchParams({ format });
+  const tok = getAuthToken();
+  if (tok) params.set("token", tok);
+  return `${API_BASE}/api/projects/${projectId}/export?${params.toString()}`;
 }

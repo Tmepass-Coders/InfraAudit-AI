@@ -112,8 +112,10 @@ def export_audit_pdf(
             story.append(Paragraph(f"{f['summary']}", body_style))
             story.append(Paragraph(f"<b>Suggested action:</b> {f['suggested_action']}", body_style))
             story.append(Paragraph(f"<b>Evidence:</b><br/>{ev_html}", body_style))
-            if f.get("officer_note"):
-                story.append(Paragraph(f"<b>Officer note:</b> {f['officer_note']}", body_style))
+            if f.get("reviewed_by") or f.get("officer_note"):
+                by_str = f" ({f['reviewed_by']})" if f.get("reviewed_by") else ""
+                note_str = f.get("officer_note") or "Status recorded."
+                story.append(Paragraph(f"<b>Officer review{by_str}:</b> {note_str}", body_style))
             story.append(Spacer(1, 8))
 
     doc.build(story)

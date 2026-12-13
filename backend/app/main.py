@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 import pymupdf
@@ -15,6 +15,7 @@ import pymupdf
 from .config import BASE_DIR, BOQ_AMOUNT_TOLERANCE_INR, EXPORT_DIR, RULES_PATH, UPLOAD_DIR, ensure_dirs
 from .db import get_conn, init_db, row_to_fact, row_to_finding, utc_now
 from .models import (
+    AuthResponse,
     BOQItemOut,
     DocumentOut,
     DocumentType,
@@ -22,6 +23,9 @@ from .models import (
     FactPatch,
     FindingOut,
     FindingReviewPatch,
+    OfficerLoginRequest,
+    OfficerOut,
+    OfficerRegisterRequest,
     ProjectCreate,
     ProjectOut,
 )
@@ -29,6 +33,13 @@ from .parsers.boq_parser import parse_boq_excel
 from .parsers.drawing_parser import parse_drawing_pdf
 from .parsers.ocr_helper import get_ocr_capabilities
 from .parsers.pdf_parser import parse_pdf
+from .services.auth import (
+    create_session,
+    hash_password,
+    resolve_session,
+    row_to_officer,
+    verify_password,
+)
 from .services.exporter import export_audit_pdf
 from .services.extractor import check_ollama_status, extract_facts_from_pdf
 from .services.normalizer import normalize_chainage, normalize_length_to_meters, normalize_structure_id, normalize_structure_type
@@ -108,8 +119,96 @@ def get_rules() -> dict:
     return _load_rules_manifest()
 
 
+def _extract_token(
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+) -> Optional[str]:
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization.split(" ", 1)[1].strip()
+    if token:
+        return token.strip()
+    return None
+
+
+def require_officer(
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+) -> dict:
+    tok = _extract_token(authorization, token)
+    if not tok:
+        raise HTTPException(status_code=401, detail="Officer sign-in required")
+    with get_conn() as conn:
+        officer = resolve_session(conn, tok)
+    if not officer:
+        raise HTTPException(status_code=401, detail="Invalid or expired officer session")
+    return officer
+
+
+@app.post("/api/auth/login", response_model=AuthResponse)
+def login_officer(payload: OfficerLoginRequest) -> AuthResponse:
+    officer_id = payload.officer_id.strip().upper()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM officers WHERE UPPER(officer_id) = ? AND is_active = 1",
+            (officer_id,),
+        ).fetchone()
+        if not row or not verify_password(payload.password, row["password_hash"]):
+            raise HTTPException(status_code=401, detail="Invalid Officer ID or password")
+        token = create_session(conn, row["id"])
+        officer = OfficerOut(**row_to_officer(row))
+    return AuthResponse(token=token, officer=officer)
+
+
+@app.post("/api/auth/register", response_model=AuthResponse)
+def register_officer(payload: OfficerRegisterRequest) -> AuthResponse:
+    officer_id = payload.officer_id.strip().upper()
+    now = utc_now()
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT id FROM officers WHERE UPPER(officer_id) = ?", (officer_id,)
+        ).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="Officer ID already registered")
+        cur = conn.execute(
+            """
+            INSERT INTO officers (officer_id, full_name, designation, region, password_hash, is_active, created_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?)
+            """,
+            (
+                officer_id,
+                payload.full_name.strip(),
+                payload.designation.strip() or "Reviewing Officer",
+                payload.region.strip() or "NHAI Regional Office",
+                hash_password(payload.password),
+                now,
+            ),
+        )
+        officer_pk = cur.lastrowid
+        row = conn.execute("SELECT * FROM officers WHERE id = ?", (officer_pk,)).fetchone()
+        token = create_session(conn, officer_pk)
+        officer = OfficerOut(**row_to_officer(row))
+    return AuthResponse(token=token, officer=officer)
+
+
+@app.get("/api/auth/me", response_model=OfficerOut)
+def get_current_officer_profile(officer: dict = Depends(require_officer)) -> OfficerOut:
+    return OfficerOut(**officer)
+
+
+@app.post("/api/auth/logout")
+def logout_officer(
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+) -> dict:
+    tok = _extract_token(authorization, token)
+    if tok:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM officer_sessions WHERE token = ?", (tok,))
+    return {"status": "logged_out"}
+
+
 @app.post("/api/projects", response_model=ProjectOut)
-def create_project(payload: ProjectCreate) -> ProjectOut:
+def create_project(payload: ProjectCreate, _: dict = Depends(require_officer)) -> ProjectOut:
     now = utc_now()
     with get_conn() as conn:
         cur = conn.execute(
@@ -129,7 +228,7 @@ def create_project(payload: ProjectCreate) -> ProjectOut:
 
 
 @app.get("/api/projects", response_model=list[ProjectOut])
-def list_projects() -> list[ProjectOut]:
+def list_projects(_: dict = Depends(require_officer)) -> list[ProjectOut]:
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM projects ORDER BY id DESC").fetchall()
         results: list[ProjectOut] = []
@@ -157,7 +256,7 @@ def list_projects() -> list[ProjectOut]:
 
 
 @app.get("/api/projects/{project_id}", response_model=ProjectOut)
-def get_project(project_id: int) -> ProjectOut:
+def get_project(project_id: int, _: dict = Depends(require_officer)) -> ProjectOut:
     with get_conn() as conn:
         r = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not r:
@@ -186,6 +285,7 @@ def upload_document(
     doc_type: DocumentType = Form(...),
     revision: Optional[str] = Form(default=None),
     file: UploadFile = File(...),
+    _: dict = Depends(require_officer),
 ) -> DocumentOut:
     ensure_dirs()
     with get_conn() as conn:
@@ -225,7 +325,7 @@ def upload_document(
 
 
 @app.get("/api/projects/{project_id}/documents", response_model=list[DocumentOut])
-def list_documents(project_id: int) -> list[DocumentOut]:
+def list_documents(project_id: int, _: dict = Depends(require_officer)) -> list[DocumentOut]:
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM documents WHERE project_id = ? ORDER BY id ASC", (project_id,)
@@ -247,7 +347,7 @@ def list_documents(project_id: int) -> list[DocumentOut]:
 
 
 @app.get("/api/projects/{project_id}/documents/{doc_id}/file")
-def download_document(project_id: int, doc_id: int) -> FileResponse:
+def download_document(project_id: int, doc_id: int, _: dict = Depends(require_officer)) -> FileResponse:
     with get_conn() as conn:
         row = conn.execute(
             "SELECT * FROM documents WHERE id = ? AND project_id = ?", (doc_id, project_id)
@@ -271,6 +371,7 @@ def preview_document_page(
     x1: Optional[float] = None,
     y1: Optional[float] = None,
     q: Optional[str] = None,
+    _: dict = Depends(require_officer),
 ) -> Response:
     with get_conn() as conn:
         row = conn.execute(
@@ -279,7 +380,9 @@ def preview_document_page(
     if not row:
         raise HTTPException(status_code=404, detail="Document not found")
     path = Path(row["stored_path"])
-    if not path.exists() or path.suffix.lower() != ".pdf":
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Stored PDF file is missing")
+    if path.suffix.lower() != ".pdf":
         raise HTTPException(status_code=400, detail="Page preview is only supported for PDF documents")
 
     doc = pymupdf.open(path)
@@ -307,7 +410,7 @@ def preview_document_page(
 
 
 @app.post("/api/projects/{project_id}/process")
-def process_project(project_id: int) -> dict:
+def process_project(project_id: int, _: dict = Depends(require_officer)) -> dict:
     with get_conn() as conn:
         proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not proj:
@@ -436,7 +539,7 @@ def process_project(project_id: int) -> dict:
 
 
 @app.get("/api/projects/{project_id}/facts", response_model=list[ExtractedFactOut])
-def list_facts(project_id: int) -> list[ExtractedFactOut]:
+def list_facts(project_id: int, _: dict = Depends(require_officer)) -> list[ExtractedFactOut]:
     with get_conn() as conn:
         doc_rows = conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()
         doc_map = {r["id"]: r for r in doc_rows}
@@ -448,7 +551,7 @@ def list_facts(project_id: int) -> list[ExtractedFactOut]:
 
 
 @app.patch("/api/facts/{fact_id}", response_model=ExtractedFactOut)
-def update_fact(fact_id: int, patch: FactPatch) -> ExtractedFactOut:
+def update_fact(fact_id: int, patch: FactPatch, _: dict = Depends(require_officer)) -> ExtractedFactOut:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM extracted_facts WHERE id = ?", (fact_id,)).fetchone()
         if not row:
@@ -494,7 +597,7 @@ def update_fact(fact_id: int, patch: FactPatch) -> ExtractedFactOut:
 
 
 @app.post("/api/projects/{project_id}/revalidate")
-def revalidate_project(project_id: int) -> dict:
+def revalidate_project(project_id: int, _: dict = Depends(require_officer)) -> dict:
     """Re-run deterministic validation rules after officer corrections to extracted facts."""
     with get_conn() as conn:
         proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
@@ -519,6 +622,7 @@ def list_findings(
     severity: Optional[str] = None,
     category: Optional[str] = None,
     review_status: Optional[str] = None,
+    _: dict = Depends(require_officer),
 ) -> list[FindingOut]:
     query = "SELECT * FROM findings WHERE project_id = ?"
     params: list = [project_id]
@@ -539,22 +643,27 @@ def list_findings(
 
 
 @app.patch("/api/findings/{finding_id}/review", response_model=FindingOut)
-def review_finding(finding_id: int, payload: FindingReviewPatch) -> FindingOut:
+def review_finding(
+    finding_id: int,
+    payload: FindingReviewPatch,
+    officer: dict = Depends(require_officer),
+) -> FindingOut:
     now = utc_now()
+    reviewer = f"{officer['full_name']} ({officer['officer_id']})"
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Finding not found")
         conn.execute(
-            "UPDATE findings SET review_status = ?, officer_note = ?, reviewed_at = ? WHERE id = ?",
-            (payload.review_status, payload.officer_note, now, finding_id),
+            "UPDATE findings SET review_status = ?, officer_note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?",
+            (payload.review_status, payload.officer_note, reviewer, now, finding_id),
         )
         updated = conn.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
     return FindingOut(**row_to_finding(updated))
 
 
 @app.get("/api/projects/{project_id}/export")
-def export_report(project_id: int, format: str = "pdf"):
+def export_report(project_id: int, format: str = "pdf", _: dict = Depends(require_officer)):
     with get_conn() as conn:
         proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not proj:
@@ -571,7 +680,7 @@ def export_report(project_id: int, format: str = "pdf"):
 
 
 @app.get("/api/projects/{project_id}/boq", response_model=list[BOQItemOut])
-def list_boq_items(project_id: int) -> list[BOQItemOut]:
+def list_boq_items(project_id: int, _: dict = Depends(require_officer)) -> list[BOQItemOut]:
     with get_conn() as conn:
         doc_rows = conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()
         doc_map = {r["id"]: r["filename"] for r in doc_rows}
@@ -615,7 +724,7 @@ def list_boq_items(project_id: int) -> list[BOQItemOut]:
 
 
 @app.delete("/api/projects/{project_id}/documents/{doc_id}")
-def delete_document(project_id: int, doc_id: int) -> dict:
+def delete_document(project_id: int, doc_id: int, _: dict = Depends(require_officer)) -> dict:
     with get_conn() as conn:
         row = conn.execute(
             "SELECT * FROM documents WHERE id = ? AND project_id = ?", (doc_id, project_id)
@@ -632,7 +741,7 @@ def delete_document(project_id: int, doc_id: int) -> dict:
 
 
 @app.delete("/api/projects/{project_id}")
-def delete_project(project_id: int) -> dict:
+def delete_project(project_id: int, _: dict = Depends(require_officer)) -> dict:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not row:
@@ -645,7 +754,7 @@ def delete_project(project_id: int) -> dict:
 
 
 @app.post("/api/demo/load")
-def load_synthetic_demo() -> dict:
+def load_synthetic_demo(officer: dict = Depends(require_officer)) -> dict:
     """Create and process a ready-to-inspect project from fixtures/synthetic/."""
     fixture_dir = BASE_DIR / "fixtures" / "synthetic"
     specs = [
@@ -685,5 +794,5 @@ def load_synthetic_demo() -> dict:
                 (project_id, src_path.name, str(dst_path), doc_type, rev, now),
             )
 
-    summary = process_project(project_id)
+    summary = process_project(project_id, officer)
     return summary

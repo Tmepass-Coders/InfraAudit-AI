@@ -106,8 +106,36 @@ class FindingOut(BaseModel):
     evidence: list[dict[str, Any]]
     review_status: ReviewStatus = "pending_review"
     officer_note: str = ""
+    reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
     created_at: str
+
+
+class OfficerOut(BaseModel):
+    id: int
+    officer_id: str
+    full_name: str
+    designation: str
+    region: str
+    created_at: str
+
+
+class OfficerLoginRequest(BaseModel):
+    officer_id: str = Field(..., min_length=2, max_length=60)
+    password: str = Field(..., min_length=4, max_length=120)
+
+
+class OfficerRegisterRequest(BaseModel):
+    officer_id: str = Field(..., min_length=3, max_length=60)
+    full_name: str = Field(..., min_length=2, max_length=120)
+    designation: str = Field(default="Reviewing Officer", max_length=120)
+    region: str = Field(default="NHAI Regional Office", max_length=120)
+    password: str = Field(..., min_length=6, max_length=120)
+
+
+class AuthResponse(BaseModel):
+    token: str
+    officer: OfficerOut
 
 
 class FindingReviewPatch(BaseModel):

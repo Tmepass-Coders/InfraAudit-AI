@@ -101,11 +101,37 @@ def init_db(db_path: Path | None = None) -> None:
                 evidence_json TEXT NOT NULL,
                 review_status TEXT NOT NULL DEFAULT 'pending_review',
                 officer_note TEXT NOT NULL DEFAULT '',
+                reviewed_by TEXT,
                 reviewed_at TEXT,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS officers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                officer_id TEXT NOT NULL UNIQUE,
+                full_name TEXT NOT NULL,
+                designation TEXT NOT NULL DEFAULT 'Reviewing Officer',
+                region TEXT NOT NULL DEFAULT 'NHAI Regional Office',
+                password_hash TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS officer_sessions (
+                token TEXT PRIMARY KEY,
+                officer_pk INTEGER NOT NULL REFERENCES officers(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
             """
         )
+        # Safe schema migration for pre-existing local SQLite databases
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(findings)").fetchall()}
+        if "reviewed_by" not in cols:
+            conn.execute("ALTER TABLE findings ADD COLUMN reviewed_by TEXT")
+
+        from .services.auth import seed_default_officer
+        seed_default_officer(conn)
 
 
 @contextmanager
@@ -164,6 +190,7 @@ def row_to_finding(row: sqlite3.Row) -> dict[str, Any]:
         "evidence": json.loads(row["evidence_json"]),
         "review_status": row["review_status"],
         "officer_note": row["officer_note"],
+        "reviewed_by": row["reviewed_by"] if "reviewed_by" in row.keys() else None,
         "reviewed_at": row["reviewed_at"],
         "created_at": row["created_at"],
     }
