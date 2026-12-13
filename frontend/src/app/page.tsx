@@ -362,9 +362,10 @@ export default function HomePage() {
         uploadFile,
         uploadType,
         uploadRevision,
-        (chunkNum, totalChunks) => {
+        (chunkNum, totalChunks, attempt) => {
+          const retryNote = attempt && attempt > 1 ? ` (retry ${attempt - 1})` : "";
           setStatusMsg(
-            `Uploading ${uploadedName}: chunk ${chunkNum}/${totalChunks} (2 MB parts)...`
+            `Uploading ${uploadedName}: chunk ${chunkNum}/${totalChunks} (1 MB parts)${retryNote}...`
           );
         }
       );
@@ -962,7 +963,15 @@ export default function HomePage() {
                       </div>
                     </div>
                     <div className="flex items-center gap-3">
-                      <span className="text-xs font-medium text-slate-700">
+                      <span
+                        className={`text-xs font-medium px-2 py-0.5 rounded ${
+                          d.status === "failed"
+                            ? "bg-red-100 text-red-800 border border-red-300"
+                            : d.status === "unsupported_format"
+                            ? "bg-amber-100 text-amber-800 border border-amber-300"
+                            : "text-slate-700"
+                        }`}
+                      >
                         {d.status}
                       </span>
                       <button
@@ -1508,6 +1517,52 @@ export default function HomePage() {
                         Reject / False Positive
                       </button>
                     </div>
+                    {(selectedFinding.review_history?.length ?? 0) > 0 && (
+                      <div className="mt-3 pt-3 border-t border-slate-200 space-y-1.5">
+                        <div className="text-xs font-semibold text-[#0F2942]">
+                          Audit Review History (
+                          {selectedFinding.review_history!.length})
+                        </div>
+                        <div className="space-y-1 max-h-40 overflow-y-auto">
+                          {selectedFinding.review_history!.map((h) => (
+                            <div
+                              key={h.id}
+                              className="text-[11px] bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5 text-slate-700"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1 font-medium">
+                                <span>
+                                  {h.event_type === "superseded_by_revalidation"
+                                    ? "Prior review archived on revalidation"
+                                    : h.event_type === "resolved_on_revalidation"
+                                    ? "Resolved on revalidation"
+                                    : "Officer decision"}
+                                  :{" "}
+                                  <strong className="uppercase">
+                                    {h.review_status.replace("_", " ")}
+                                  </strong>
+                                </span>
+                                <span className="text-slate-500">
+                                  {h.reviewed_by || "Officer"} •{" "}
+                                  {new Date(
+                                    h.reviewed_at || h.recorded_at
+                                  ).toLocaleString()}
+                                </span>
+                              </div>
+                              {h.officer_note && (
+                                <div className="text-slate-600 mt-0.5">
+                                  Note: {h.officer_note}
+                                </div>
+                              )}
+                              {h.superseded_reason && (
+                                <div className="text-amber-700 mt-0.5">
+                                  {h.superseded_reason}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

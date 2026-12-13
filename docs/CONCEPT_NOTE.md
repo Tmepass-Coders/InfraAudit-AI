@@ -19,13 +19,13 @@ Detailed Project Reports (DPRs) for National Highway projects span thousands of 
    - GAD drawings extract title-block metadata (`Drawing No`, `Rev`, `Scale`, `Units`) and explicit dimensions, with optional local OCR (`tesseract`/`paddleocr`) for scanned pages.
    - Optional local LLM inference via Ollama (`qwen2.5:3b`) runs only on unparsed prose pages under a strict JSON schema, and every LLM-extracted item is verified against the source text before acceptance.
 4. **Canonical Normalization:** Converts heterogeneous engineering notations (`7500 mm` → `7.5 m`, `2 x 4.0 m` → `8.0 m`, `Km 12.450` / `12+450` → `12450.0 m`) while preserving original raw strings, revisions, and source coordinates.
-5. **Deterministic Validation Engine:** Matches physical structures across documents by `Structure ID` or `(structure_type, chainage)` within tolerance, runs versioned rules (`CORE-001`–`007`, `NEXT-001`–`003`), and gates IRC/MoRTH compliance rules (`ADV-IRC-001`) behind verified clause metadata.
-6. **Officer-in-the-Loop Review & Export:** Surfaces every finding with severity (`Critical`, `Major`, `Minor`, `Advisory`), highlighted PDF page previews, and suggested compliance actions, exporting a formal ReportLab PDF or JSON audit bundle.
+5. **Deterministic Validation Engine:** Matches physical structures across documents by `Structure ID` or `(structure_type, chainage)` within tolerance, runs versioned rules (`CORE-001`–`007`, `NEXT-001`–`003`) including section-scoped BOQ total verification, and gates IRC/MoRTH compliance rules (`ADV-IRC-001`) behind verified clause metadata.
+6. **Officer-in-the-Loop Review, Audit History & Export:** Surfaces every finding with severity (`Critical`, `Major`, `Minor`, `Advisory`), highlighted PDF page previews, and suggested compliance actions; preserves unchanged officer decisions across revalidations while archiving superseded decisions in `finding_review_history` before exporting a formal ReportLab PDF or JSON audit bundle.
 
 ## 4. Technology Stack & Cost
-- **Frontend:** Next.js 15, React 19, TypeScript, Tailwind CSS (NHAI portal design system)
+- **Frontend:** Next.js 15, React 19, TypeScript, Tailwind CSS (NHAI portal design system) with resilient `1 MB` chunked browser uploads (with retry) up to `25 MB` on Vercel
 - **Backend:** Python 3.12, FastAPI, Pydantic
-- **Persistence:** SQLite (`data/infraaudit.db`) for zero-cost offline execution; Neon Postgres (`DATABASE_URL` + `document_blobs`) for shared multi-instance serverless deployment on Vercel Services (Beta)
+- **Persistence:** SQLite (`data/infraaudit.db`) for zero-cost offline execution (supporting `355+ MB` local alignment drawings); Neon Postgres (`DATABASE_URL` + `document_blobs` + `upload_chunks`) for shared multi-instance serverless deployment on Vercel Services (Beta)
 - **Parsing & Reporting:** `PyMuPDF`, `pdfplumber`, `openpyxl`, `ReportLab`, `Pytest`
 - **Local AI (Optional):** Ollama (`qwen2.5:3b`) + Tesseract/PaddleOCR
 - **Additional Software/API Cost:** INR 0 (free-tier local & cloud PoC).

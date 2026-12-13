@@ -179,12 +179,32 @@ def _init_postgres(db_url: str) -> None:
             PRIMARY KEY (upload_id, chunk_index)
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS finding_review_history (
+            id SERIAL PRIMARY KEY,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            finding_id INTEGER REFERENCES findings(id) ON DELETE SET NULL,
+            finding_key TEXT NOT NULL,
+            conclusion_hash TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            review_status TEXT NOT NULL,
+            officer_note TEXT NOT NULL DEFAULT '',
+            reviewed_by TEXT,
+            reviewed_at TEXT,
+            event_type TEXT NOT NULL,
+            superseded_reason TEXT,
+            recorded_at TEXT NOT NULL
+        )
+        """,
     ]
 
     with psycopg.connect(db_url, row_factory=dict_row) as raw_conn:
         wrapped = _PgConnWrapper(raw_conn)
         # Fast-path check on latest schema table before taking advisory lock
-        exists_row = wrapped.execute("SELECT to_regclass('public.upload_chunks') AS tbl").fetchone()
+        exists_row = wrapped.execute("SELECT to_regclass('public.finding_review_history') AS tbl").fetchone()
         if exists_row and exists_row["tbl"] is not None:
             _PG_INITIALIZED = True
             return
@@ -332,6 +352,25 @@ def init_db(db_path: Path | None = None) -> None:
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (upload_id, chunk_index)
             );
+
+            CREATE TABLE IF NOT EXISTS finding_review_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                finding_id INTEGER REFERENCES findings(id) ON DELETE SET NULL,
+                finding_key TEXT NOT NULL,
+                conclusion_hash TEXT NOT NULL,
+                rule_id TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                review_status TEXT NOT NULL,
+                officer_note TEXT NOT NULL DEFAULT '',
+                reviewed_by TEXT,
+                reviewed_at TEXT,
+                event_type TEXT NOT NULL,
+                superseded_reason TEXT,
+                recorded_at TEXT NOT NULL
+            );
             """
         )
         cols = {r[1] for r in conn.execute("PRAGMA table_info(findings)").fetchall()}
@@ -381,9 +420,34 @@ def get_conn(db_path: Path | None = None) -> Iterator[Any]:
         );
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS finding_review_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            finding_id INTEGER REFERENCES findings(id) ON DELETE SET NULL,
+            finding_key TEXT NOT NULL,
+            conclusion_hash TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            review_status TEXT NOT NULL,
+            officer_note TEXT NOT NULL DEFAULT '',
+            reviewed_by TEXT,
+            reviewed_at TEXT,
+            event_type TEXT NOT NULL,
+            superseded_reason TEXT,
+            recorded_at TEXT NOT NULL
+        );
+        """
+    )
     try:
         yield conn
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 

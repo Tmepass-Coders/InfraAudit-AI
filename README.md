@@ -44,7 +44,7 @@ InfraAudit-AI/
 │   │       ├── exporter.py          # ReportLab PDF audit report generator (with officer attribution)
 │   │       └── synthetic_demo.py    # On-demand synthetic NH-48 DPR/Schedule/GAD/BOQ generator
 │   ├── tests/
-│   │   └── test_pipeline.py         # Pytest suite (14 tests: normalizers, auth/cookie, chunked uploads, E2E, rules, CAD fallback, BOQ, Schedule C)
+│   │   └── test_pipeline.py         # Pytest suite (20 tests: normalizers, auth/cookie, chunked retry/413, review history, BOQ sections, E2E, failure isolation)
 │   ├── requirements.txt             # Production dependencies (Vercel + local)
 │   └── requirements-dev.txt         # Local dev/test dependencies (includes pytest)
 ├── frontend/
@@ -94,10 +94,10 @@ InfraAudit-AI/
    - `CORE-006` — Cross-document chainage consistency (`Major` / `Critical`)
    - `CORE-007` — Cross-document structure type consistency (`Major`)
    - `NEXT-001` — BOQ line-item arithmetic (`Quantity × Rate = Amount`, `Major`)
-   - `NEXT-002` — BOQ sheet/grand total arithmetic (`Critical`)
+   - `NEXT-002` — BOQ section subtotal & grand total verification without double-counting subtotals (`Critical`, or `Advisory` when scope is ambiguous/inclusive)
    - `NEXT-003` — Document revision mismatch across project files (`Minor`)
    - `ADV-IRC-001` — Disabled by default (`clause_verified: false`) until IRC/MoRTH source, edition, clause, and applicability are verified.
-6. **Review & Export:** Inspect extracted structure parameters and parsed BOQ rows, correct values and revalidate, filter discrepancies by severity/category/status/structure, inspect side-by-side highlighted PDF page previews, record officer decisions, and export a structured **ReportLab** audit PDF or JSON bundle. Or click **Load Synthetic Demo** in the header to test the full pipeline in one click.
+6. **Review, Audit History & Export:** Inspect extracted structure parameters and parsed BOQ rows, correct values and revalidate (preserving unchanged officer decisions while archiving altered findings into `finding_review_history`), filter discrepancies by severity/category/status/structure, inspect side-by-side highlighted PDF page previews, record officer decisions, and export a structured **ReportLab** audit PDF or JSON bundle. Or click **Load Synthetic Demo** in the header to test the full pipeline in one click.
 
 ---
 
@@ -139,11 +139,12 @@ cd frontend && npm run build
 ```
 
 ### Verified Local & Production Results
-- **Pytest (`backend/tests/test_pipeline.py`):** `13 passed` (`test_normalizers`, `test_officer_auth_flow`, `test_end_to_end_pipeline`, `test_demo_loader`, `test_chainage_and_type_mismatch_rules`, `test_non_structure_facility_tables_ignored`, `test_odd_chainage_and_unit_edge_cases`, `test_multipage_table_extraction`, `test_raster_pdf_emits_explicit_ocr_warning`, `test_auth_cookie_bearer_and_rejects_query_token`, `test_revision_mismatch_flag`, `test_pdf_parser_falls_back_when_pdfplumber_fails`, `test_boq_parser_skips_column_index_subheader_and_dimension_totals`)
-- **Synthetic Benchmark (`scripts/evaluate_prototype.py`):** `40.9 ms` end-to-end processing, `6/6` ground-truth fact matches (`fact_recall: 1.0`), `discrepancy_precision: 1.0`, `discrepancy_recall: 1.0` across `6` findings
-- **Local Official NHAI Sample Package Run (`NH-753B`, gitignored local artifacts only):** Processed `Draft DPR (Main Report)-R1.pdf` (`77` pp., `160` facts), `Schedule B` (`61` pp., `391` facts), `Schedule C` (`24` pp., `2` facts), and `Cost Estimate - Road works (R4).xlsx` (`74` sheets, `2,447` BOQ rows) in **`22.86 s`**, generating `1,007` findings (`24` Critical, `388` Major, `42` Minor, `553` Advisory; PDF report saved locally under gitignored `data/exports/`). CAD-exported `NH 753B TCS -02-09-2026.pdf` (`20` pp.) also parses safely via `pymupdf` fallback without `PdfminerException` crash.
-- **Frontend Production Build (`frontend/`):** `next build` (`Next.js 15.5.29`) compiled and type-checked cleanly
-- **Live Vercel Production (`https://infraaudit-ai.vercel.app`):** Verified in fresh incognito headless Chrome + API E2E checks: officer login (`NHAI-OFF-001` setting `HttpOnly` cookie), `?token=` URL rejection (`401`), synthetic demo processing, all 3 `CORE-001` highlighted PNG page previews (`image/png` via authenticated blob fetch with `0` tokens in URLs), officer review attribution, ReportLab PDF export, and `0` runtime error logs (`vercel logs`)
+- **Pytest (`backend/tests/test_pipeline.py`):** `20 passed` — covers normalizers, officer auth (`HttpOnly` cookie / Bearer / `?token=` rejection), E2E pipeline, demo loader, chainage/type/revision rules, Schedule C filter, multipage & split `Nos × Span` table extraction, raster PDF explicit warning, CAD `PyMuPDF` fallback, BOQ subheader/dimension-total skips, **section-scoped BOQ totals + ambiguous `Advisory`**, **transactional review-history preservation across revalidation (SQLite & legacy schema compat)**, **corrupt/unsupported document isolation**, and **chunked upload retry idempotency + `VERCEL=1` `25 MB` HTTP `413` limit**.
+- **Synthetic Benchmark (`scripts/evaluate_prototype.py` — Toy Fixture Only):** `~40–45 ms` end-to-end processing, `6/6` ground-truth fact matches (`fact_recall: 1.0`), `discrepancy_precision: 1.0`, `discrepancy_recall: 1.0` across `6` findings. *(Kept strictly separate from real-sample metrics below.)*
+- **Real NHAI Sample Evaluation (`NH-753B`, git-ignored 42-case Dev/Held-Out Benchmark):**
+  - Core `4`-file package (`10.03 MB`, `162` PDF pp., `74` Excel sheets) improved from baseline (`28.6%` case accuracy, `1,005` findings, `P=0.167`, `R=0.231`) to post-tuning **`34/42` (`81.0%`)** (`26.31 s` eval / `23.28 s` at `607.5 MB` peak RSS, `279` facts, `275` findings, `P=0.857`, `R=0.462`; held-out `22` cases: `31.8% → 77.3%`, `P=0.667`, `R=0.333`, with `9` cases flagged provisional for domain-engineer confirmation; `data/exports/nh753b_local_audit_report.pdf` saved locally git-ignored).
+  - Large local alignment drawing (`NH 753B - Plan & Profile.pdf`, `355.75 MB`, `83` pp.) completed locally in **`27.83 s`** (`1,529.7 MB` peak RSS, `114` facts, `1` OCR-candidate flagged).
+- **Hosted Upload Caps & Live Vercel Production (`https://infraaudit-ai.vercel.app`):** Direct uploads switch automatically at `3.5 MB` to `1 MB` chunked parts (up to `3` automatic retries per chunk, `30 s` timeout) up to the enforced **`25 MB` hosted limit** (`HTTP 413` beyond `25 MB`); multi-hundred-MB CAD drawings run locally via `./scripts/run_dev.sh`. Verified live against Neon Postgres: `HttpOnly` cookie auth, `?token=` rejection, synthetic demo + PNG previews, **revalidation review preservation + `finding_review_history`**, corrupt/unsupported document isolation, **`3.6 MB` browser chunk upload with simulated `HTTP 503` `(retry 1)` recovery**, ReportLab PDF export, and `0` error logs via `vercel logs`.
 
 ### 3. Run the Application Locally
 ```bash

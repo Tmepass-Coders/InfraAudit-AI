@@ -132,10 +132,15 @@ def parse_boq_excel(path: Path) -> tuple[list[ParsedBOQRow], int]:
                     continue
 
                 desc_l = desc_str.lower()
-                is_total = any(
-                    kw in desc_l
-                    for kw in ["total", "sub-total", "subtotal", "grand total"]
-                ) and not any(dk in desc_l for dk in _DIMENSION_TOTAL_KW)
+                is_total = (
+                    qty_val is None
+                    and rate_val is None
+                    and any(
+                        kw in desc_l
+                        for kw in ["total", "sub-total", "subtotal", "grand total"]
+                    )
+                    and not any(dk in desc_l for dk in _DIMENSION_TOTAL_KW)
+                )
 
                 # If workbook wasn't saved with cached formula results, evaluate simple =A*B or =SUM(A:B)
                 if amt_val is None and isinstance(amt_formula, str) and amt_formula.startswith("="):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import hashlib
 import json
 import os
 import shutil
@@ -42,6 +43,7 @@ from .models import (
     OfficerRegisterRequest,
     ProjectCreate,
     ProjectOut,
+    ReviewHistoryEntry,
 )
 from .parsers.boq_parser import parse_boq_excel
 from .parsers.drawing_parser import parse_drawing_pdf
@@ -90,9 +92,231 @@ def _load_rules_manifest() -> dict:
     return load_rules_manifest()
 
 
-def _insert_findings(conn, project_id: int, finding_drafts, now: str) -> None:
-    for fd in finding_drafts:
-        conn.execute(
+def _finding_base_key(
+    rule_id: str, structure_key: Optional[str], evidence: list[dict[str, Any]]
+) -> str:
+    s_key = (structure_key or "").strip()
+    if s_key and rule_id != "CORE-005":
+        return f"{rule_id}::{s_key}"
+    ev_anchors = sorted(
+        f"{e.get('document_id')}:{e.get('page_number')}:{e.get('cell_ref') or ''}"
+        for e in (evidence or [])
+    )
+    return f"{rule_id}::{s_key}::{'|'.join(ev_anchors)}"
+
+
+def _finding_conclusion_hash(
+    *,
+    rule_id: str,
+    category: str,
+    severity: str,
+    title: str,
+    summary: str,
+    structure_key: Optional[str],
+    chainage_display: Optional[str],
+    suggested_action: str,
+    clause_ref: Optional[str],
+    evidence: list[dict[str, Any]],
+) -> str:
+    payload = {
+        "rule_id": rule_id,
+        "category": category,
+        "severity": severity,
+        "title": title,
+        "summary": summary,
+        "structure_key": structure_key,
+        "chainage_display": chainage_display,
+        "suggested_action": suggested_action,
+        "clause_ref": clause_ref,
+        "evidence": evidence,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _assign_unique_finding_keys(items: list[dict[str, Any]]) -> list[tuple[str, str, dict[str, Any]]]:
+    counts: dict[str, int] = {}
+    out: list[tuple[str, str, dict[str, Any]]] = []
+    for item in items:
+        base = _finding_base_key(
+            item["rule_id"], item.get("structure_key"), item.get("evidence") or []
+        )
+        ord_idx = counts.get(base, 0)
+        counts[base] = ord_idx + 1
+        uniq_key = f"{base}#{ord_idx}"
+        c_hash = _finding_conclusion_hash(
+            rule_id=item["rule_id"],
+            category=item["category"],
+            severity=item["severity"],
+            title=item["title"],
+            summary=item["summary"],
+            structure_key=item.get("structure_key"),
+            chainage_display=item.get("chainage_display"),
+            suggested_action=item["suggested_action"],
+            clause_ref=item.get("clause_ref"),
+            evidence=item.get("evidence") or [],
+        )
+        out.append((uniq_key, c_hash, item))
+    return out
+
+
+def _has_human_review(f: dict[str, Any]) -> bool:
+    return bool(
+        (f.get("review_status") and f["review_status"] != "pending_review")
+        or (f.get("officer_note") or "").strip()
+        or f.get("reviewed_by")
+        or f.get("reviewed_at")
+    )
+
+
+def _insert_history_row(
+    conn: Any,
+    *,
+    project_id: int,
+    finding_id: Optional[int],
+    finding_key: str,
+    conclusion_hash: str,
+    rule_id: str,
+    severity: str,
+    title: str,
+    summary: str,
+    review_status: str,
+    officer_note: str,
+    reviewed_by: Optional[str],
+    reviewed_at: Optional[str],
+    event_type: str,
+    superseded_reason: Optional[str],
+    recorded_at: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO finding_review_history (
+            project_id, finding_id, finding_key, conclusion_hash, rule_id, severity,
+            title, summary, review_status, officer_note, reviewed_by, reviewed_at,
+            event_type, superseded_reason, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            project_id,
+            finding_id,
+            finding_key,
+            conclusion_hash,
+            rule_id,
+            severity,
+            title,
+            summary,
+            review_status,
+            officer_note,
+            reviewed_by,
+            reviewed_at,
+            event_type,
+            superseded_reason,
+            recorded_at,
+        ),
+    )
+
+
+def _sync_findings_transactional(
+    conn: Any, project_id: int, finding_drafts: list[Any], now: str
+) -> dict[str, int]:
+    """Reconcile findings transactionally: keep unchanged decisions, archive changed/resolved ones."""
+    existing_rows = conn.execute(
+        "SELECT * FROM findings WHERE project_id = ? ORDER BY id ASC", (project_id,)
+    ).fetchall()
+    old_items = [row_to_finding(r) for r in existing_rows]
+    old_tagged = _assign_unique_finding_keys(old_items)
+    old_by_key = {k: (h, item) for k, h, item in old_tagged}
+
+    new_dicts = [
+        {
+            "rule_id": fd.rule_id,
+            "category": fd.category,
+            "severity": fd.severity,
+            "title": fd.title,
+            "summary": fd.summary,
+            "structure_key": fd.structure_key,
+            "chainage_display": fd.chainage_display,
+            "suggested_action": fd.suggested_action,
+            "clause_ref": fd.clause_ref,
+            "evidence": fd.evidence,
+        }
+        for fd in finding_drafts
+    ]
+    new_tagged = _assign_unique_finding_keys(new_dicts)
+
+    preserved = 0
+    reset_to_pending = 0
+    resolved_archived = 0
+    handled_old_keys: set[str] = set()
+
+    for key, new_hash, item in new_tagged:
+        existing = old_by_key.get(key)
+        if existing is not None:
+            old_hash, old_item = existing
+            handled_old_keys.add(key)
+            if old_hash == new_hash:
+                # Unchanged finding: keep row & existing decision in place
+                if _has_human_review(old_item):
+                    preserved += 1
+                continue
+
+            # Changed evidence or conclusion: archive prior review if present & reset new finding to pending_review
+            old_id = old_item["id"]
+            if _has_human_review(old_item):
+                _insert_history_row(
+                    conn,
+                    project_id=project_id,
+                    finding_id=None,
+                    finding_key=key,
+                    conclusion_hash=old_hash,
+                    rule_id=old_item["rule_id"],
+                    severity=old_item["severity"],
+                    title=old_item["title"],
+                    summary=old_item["summary"],
+                    review_status=old_item["review_status"],
+                    officer_note=old_item.get("officer_note") or "",
+                    reviewed_by=old_item.get("reviewed_by"),
+                    reviewed_at=old_item.get("reviewed_at"),
+                    event_type="superseded_by_revalidation",
+                    superseded_reason="Evidence or conclusion changed on revalidation",
+                    recorded_at=now,
+                )
+                reset_to_pending += 1
+
+            conn.execute("DELETE FROM findings WHERE id = ?", (old_id,))
+            new_id = insert_and_get_id(
+                conn,
+                """
+                INSERT INTO findings (
+                    project_id, rule_id, category, severity, title, summary,
+                    structure_key, chainage_display, suggested_action, clause_ref,
+                    evidence_json, review_status, officer_note, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', '', ?)
+                """,
+                (
+                    project_id,
+                    item["rule_id"],
+                    item["category"],
+                    item["severity"],
+                    item["title"],
+                    item["summary"],
+                    item["structure_key"],
+                    item["chainage_display"],
+                    item["suggested_action"],
+                    item["clause_ref"],
+                    json.dumps(item["evidence"]),
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE finding_review_history SET finding_id = ? WHERE project_id = ? AND finding_key = ?",
+                (new_id, project_id, key),
+            )
+            continue
+
+        insert_and_get_id(
+            conn,
             """
             INSERT INTO findings (
                 project_id, rule_id, category, severity, title, summary,
@@ -102,19 +326,94 @@ def _insert_findings(conn, project_id: int, finding_drafts, now: str) -> None:
             """,
             (
                 project_id,
-                fd.rule_id,
-                fd.category,
-                fd.severity,
-                fd.title,
-                fd.summary,
-                fd.structure_key,
-                fd.chainage_display,
-                fd.suggested_action,
-                fd.clause_ref,
-                json.dumps(fd.evidence),
+                item["rule_id"],
+                item["category"],
+                item["severity"],
+                item["title"],
+                item["summary"],
+                item["structure_key"],
+                item["chainage_display"],
+                item["suggested_action"],
+                item["clause_ref"],
+                json.dumps(item["evidence"]),
                 now,
             ),
         )
+
+    for key, (old_hash, old_item) in old_by_key.items():
+        if key in handled_old_keys:
+            continue
+        if _has_human_review(old_item):
+            _insert_history_row(
+                conn,
+                project_id=project_id,
+                finding_id=None,
+                finding_key=key,
+                conclusion_hash=old_hash,
+                rule_id=old_item["rule_id"],
+                severity=old_item["severity"],
+                title=old_item["title"],
+                summary=old_item["summary"],
+                review_status=old_item["review_status"],
+                officer_note=old_item.get("officer_note") or "",
+                reviewed_by=old_item.get("reviewed_by"),
+                reviewed_at=old_item.get("reviewed_at"),
+                event_type="resolved_on_revalidation",
+                superseded_reason="Finding resolved after edit and revalidation",
+                recorded_at=now,
+            )
+            resolved_archived += 1
+        conn.execute("DELETE FROM findings WHERE id = ?", (old_item["id"],))
+
+    return {
+        "findings_generated": len(new_tagged),
+        "preserved_reviews": preserved,
+        "reset_to_pending": reset_to_pending,
+        "resolved_archived": resolved_archived,
+    }
+
+
+def _attach_review_history(conn: Any, project_id: int, findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not findings:
+        return findings
+    hist_rows = conn.execute(
+        "SELECT * FROM finding_review_history WHERE project_id = ? ORDER BY id DESC",
+        (project_id,),
+    ).fetchall()
+    by_fid: dict[int, list[dict[str, Any]]] = {}
+    by_key: dict[str, list[dict[str, Any]]] = {}
+    for hr in hist_rows:
+        entry = {
+            "id": hr["id"],
+            "project_id": hr["project_id"],
+            "finding_id": hr["finding_id"],
+            "finding_key": hr["finding_key"],
+            "rule_id": hr["rule_id"],
+            "severity": hr["severity"],
+            "title": hr["title"],
+            "summary": hr["summary"],
+            "review_status": hr["review_status"],
+            "officer_note": hr["officer_note"],
+            "reviewed_by": hr["reviewed_by"],
+            "reviewed_at": hr["reviewed_at"],
+            "event_type": hr["event_type"],
+            "superseded_reason": hr["superseded_reason"],
+            "recorded_at": hr["recorded_at"],
+        }
+        if hr["finding_id"] is not None:
+            by_fid.setdefault(int(hr["finding_id"]), []).append(entry)
+        by_key.setdefault(hr["finding_key"], []).append(entry)
+
+    tagged = _assign_unique_finding_keys(findings)
+    for uniq_key, _h, item in tagged:
+        seen_ids: set[int] = set()
+        merged: list[dict[str, Any]] = []
+        for src in (by_fid.get(item["id"], []) + by_key.get(uniq_key, [])):
+            if src["id"] not in seen_ids:
+                seen_ids.add(src["id"])
+                merged.append(src)
+        item["review_history"] = merged
+    return findings
 
 
 @app.get("/api/health")
@@ -516,7 +815,10 @@ def preview_document_page(
     if path.suffix.lower() != ".pdf":
         raise HTTPException(status_code=400, detail="Page preview is only supported for PDF documents")
 
-    doc = pymupdf.open(path)
+    try:
+        doc = pymupdf.open(path)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Unable to open PDF for preview: {type(exc).__name__}")
     try:
         if page_number < 1 or page_number > len(doc):
             raise HTTPException(status_code=404, detail="Page number out of range")
@@ -552,99 +854,115 @@ def process_project(project_id: int, _: dict = Depends(require_officer)) -> dict
         if not docs:
             raise HTTPException(status_code=400, detail="Upload at least one document first")
 
-        # Clear previous auto-extracted facts (preserve nothing stale) and previous findings
+        # Clear previous auto-extracted facts (preserve findings/reviews until sync completes cleanly)
         conn.execute("DELETE FROM extracted_facts WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM boq_items WHERE project_id = ?", (project_id,))
-        conn.execute("DELETE FROM findings WHERE project_id = ?", (project_id,))
 
         now = utc_now()
+        processed_count = 0
+        failed_docs = 0
+        unsupported_docs = 0
         for d in docs:
             file_path = ensure_local_document_file(conn, d)
             suffix = file_path.suffix.lower()
             doc_rev = d["revision"]
 
-            if d["doc_type"] == "boq" and suffix in {".xlsx", ".xlsm", ".xltx"}:
-                boq_rows, sheet_cnt = parse_boq_excel(file_path)
-                for item in boq_rows:
-                    conn.execute(
-                        """
-                        INSERT INTO boq_items (
-                            project_id, document_id, sheet_name, row_number, item_code,
-                            description, unit, quantity, rate, stated_amount, computed_amount,
-                            is_total_row, cell_ref, source_snippet, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            project_id,
-                            d["id"],
-                            item.sheet_name,
-                            item.row_number,
-                            item.item_code,
-                            item.description,
-                            item.unit,
-                            item.quantity,
-                            item.rate,
-                            item.stated_amount,
-                            item.computed_amount,
-                            int(item.is_total_row),
-                            item.cell_ref,
-                            item.source_snippet,
-                            now,
-                        ),
-                    )
-                conn.execute(
-                    "UPDATE documents SET page_count = ?, status = 'processed', parse_method = 'openpyxl' WHERE id = ?",
-                    (sheet_cnt, d["id"]),
-                )
-            elif suffix == ".pdf":
-                if d["doc_type"] == "gad_drawing":
-                    parsed, detected_rev = parse_drawing_pdf(file_path)
-                    if not doc_rev and detected_rev:
-                        doc_rev = detected_rev
-                else:
-                    parsed = parse_pdf(file_path)
+            try:
+                if not file_path.exists():
+                    raise FileNotFoundError(f"Stored file not found: {d['filename']}")
 
-                facts = extract_facts_from_pdf(parsed, doc_revision=doc_rev)
-                for f in facts:
+                if d["doc_type"] == "boq" and suffix in {".xlsx", ".xlsm", ".xltx"}:
+                    boq_rows, sheet_cnt = parse_boq_excel(file_path)
+                    for item in boq_rows:
+                        conn.execute(
+                            """
+                            INSERT INTO boq_items (
+                                project_id, document_id, sheet_name, row_number, item_code,
+                                description, unit, quantity, rate, stated_amount, computed_amount,
+                                is_total_row, cell_ref, source_snippet, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                project_id,
+                                d["id"],
+                                item.sheet_name,
+                                item.row_number,
+                                item.item_code,
+                                item.description,
+                                item.unit,
+                                item.quantity,
+                                item.rate,
+                                item.stated_amount,
+                                item.computed_amount,
+                                int(item.is_total_row),
+                                item.cell_ref,
+                                item.source_snippet,
+                                now,
+                            ),
+                        )
                     conn.execute(
-                        """
-                        INSERT INTO extracted_facts (
-                            project_id, document_id, page_number, structure_id, structure_type,
-                            chainage_raw, chainage_m, span_raw, span_m, width_raw, width_m,
-                            revision, confidence, uncertain, extraction_method, source_snippet,
-                            bbox_json, officer_corrected, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                        """,
-                        (
-                            project_id,
-                            d["id"],
-                            f.page_number,
-                            f.structure_id,
-                            f.structure_type,
-                            f.chainage_raw,
-                            f.chainage_m,
-                            f.span_raw,
-                            f.span_m,
-                            f.width_raw,
-                            f.width_m,
-                            f.revision,
-                            f.confidence,
-                            int(f.uncertain),
-                            f.extraction_method,
-                            f.source_snippet,
-                            json.dumps(f.bbox) if f.bbox else None,
-                            now,
-                        ),
+                        "UPDATE documents SET page_count = ?, status = 'processed', parse_method = 'openpyxl' WHERE id = ?",
+                        (sheet_cnt, d["id"]),
                     )
+                    processed_count += 1
+                elif suffix == ".pdf":
+                    if d["doc_type"] == "gad_drawing":
+                        parsed, detected_rev = parse_drawing_pdf(file_path)
+                        if not doc_rev and detected_rev:
+                            doc_rev = detected_rev
+                    else:
+                        parsed = parse_pdf(file_path)
+
+                    facts = extract_facts_from_pdf(parsed, doc_revision=doc_rev)
+                    for f in facts:
+                        conn.execute(
+                            """
+                            INSERT INTO extracted_facts (
+                                project_id, document_id, page_number, structure_id, structure_type,
+                                chainage_raw, chainage_m, span_raw, span_m, width_raw, width_m,
+                                revision, confidence, uncertain, extraction_method, source_snippet,
+                                bbox_json, officer_corrected, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                            """,
+                            (
+                                project_id,
+                                d["id"],
+                                f.page_number,
+                                f.structure_id,
+                                f.structure_type,
+                                f.chainage_raw,
+                                f.chainage_m,
+                                f.span_raw,
+                                f.span_m,
+                                f.width_raw,
+                                f.width_m,
+                                f.revision,
+                                f.confidence,
+                                int(f.uncertain),
+                                f.extraction_method,
+                                f.source_snippet,
+                                json.dumps(f.bbox) if f.bbox else None,
+                                now,
+                            ),
+                        )
+                    conn.execute(
+                        "UPDATE documents SET page_count = ?, revision = COALESCE(revision, ?), status = 'processed', parse_method = ? WHERE id = ?",
+                        (parsed.page_count, doc_rev, parsed.parse_method, d["id"]),
+                    )
+                    processed_count += 1
+                else:
+                    conn.execute(
+                        "UPDATE documents SET status = 'unsupported_format', parse_method = ? WHERE id = ?",
+                        (f"unsupported:{suffix or 'unknown'}", d["id"]),
+                    )
+                    unsupported_docs += 1
+            except Exception as exc:
+                err_tag = f"error:{type(exc).__name__}: {str(exc)[:140]}"
                 conn.execute(
-                    "UPDATE documents SET page_count = ?, revision = COALESCE(revision, ?), status = 'processed', parse_method = ? WHERE id = ?",
-                    (parsed.page_count, doc_rev, parsed.parse_method, d["id"]),
+                    "UPDATE documents SET status = 'failed', parse_method = ? WHERE id = ?",
+                    (err_tag, d["id"]),
                 )
-            else:
-                conn.execute(
-                    "UPDATE documents SET status = 'unsupported_format' WHERE id = ?",
-                    (d["id"],),
-                )
+                failed_docs += 1
 
         # Reload normalized records and run validation
         doc_rows = conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()
@@ -658,14 +976,17 @@ def process_project(project_id: int, _: dict = Depends(require_officer)) -> dict
         boq_list = [dict(r) for r in boq_rows_db]
 
         finding_drafts = run_validation(facts_list, boq_list, doc_dicts)
-        _insert_findings(conn, project_id, finding_drafts, now)
+        sync_stats = _sync_findings_transactional(conn, project_id, finding_drafts, now)
 
     return {
         "project_id": project_id,
         "documents_processed": len(docs),
+        "documents_succeeded": processed_count,
+        "documents_failed": failed_docs,
+        "documents_unsupported": unsupported_docs,
         "facts_extracted": len(facts_list),
         "boq_items_parsed": len(boq_list),
-        "findings_generated": len(finding_drafts),
+        **sync_stats,
     }
 
 
@@ -729,12 +1050,11 @@ def update_fact(fact_id: int, patch: FactPatch, _: dict = Depends(require_office
 
 @app.post("/api/projects/{project_id}/revalidate")
 def revalidate_project(project_id: int, _: dict = Depends(require_officer)) -> dict:
-    """Re-run deterministic validation rules after officer corrections to extracted facts."""
+    """Re-run deterministic validation rules atomically while preserving unchanged reviews and history."""
     with get_conn() as conn:
         proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found")
-        conn.execute("DELETE FROM findings WHERE project_id = ?", (project_id,))
         doc_rows = conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()
         doc_map = {r["id"]: r for r in doc_rows}
         fact_rows = conn.execute("SELECT * FROM extracted_facts WHERE project_id = ?", (project_id,)).fetchall()
@@ -743,8 +1063,8 @@ def revalidate_project(project_id: int, _: dict = Depends(require_officer)) -> d
         facts_list = [row_to_fact(r, doc_map) for r in fact_rows]
         boq_list = [dict(r) for r in boq_rows]
         finding_drafts = run_validation(facts_list, boq_list, [dict(r) for r in doc_rows])
-        _insert_findings(conn, project_id, finding_drafts, utc_now())
-    return {"project_id": project_id, "findings_generated": len(finding_drafts)}
+        sync_stats = _sync_findings_transactional(conn, project_id, finding_drafts, utc_now())
+    return {"project_id": project_id, **sync_stats}
 
 
 @app.get("/api/projects/{project_id}/findings", response_model=list[FindingOut])
@@ -770,7 +1090,21 @@ def list_findings(
 
     with get_conn() as conn:
         rows = conn.execute(query, params).fetchall()
-    return [FindingOut(**row_to_finding(r)) for r in rows]
+        items = _attach_review_history(conn, project_id, [row_to_finding(r) for r in rows])
+    return [FindingOut(**item) for item in items]
+
+
+@app.get("/api/projects/{project_id}/review-history", response_model=list[ReviewHistoryEntry])
+def list_review_history(project_id: int, _: dict = Depends(require_officer)) -> list[ReviewHistoryEntry]:
+    with get_conn() as conn:
+        proj = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        rows = conn.execute(
+            "SELECT * FROM finding_review_history WHERE project_id = ? ORDER BY id DESC",
+            (project_id,),
+        ).fetchall()
+    return [ReviewHistoryEntry(**dict(r)) for r in rows]
 
 
 @app.patch("/api/findings/{finding_id}/review", response_model=FindingOut)
@@ -785,12 +1119,39 @@ def review_finding(
         row = conn.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Finding not found")
+        project_id = row["project_id"]
+        all_rows = conn.execute(
+            "SELECT * FROM findings WHERE project_id = ? ORDER BY id ASC", (project_id,)
+        ).fetchall()
+        tagged = _assign_unique_finding_keys([row_to_finding(r) for r in all_rows])
+        match = next((t for t in tagged if t[2]["id"] == finding_id), None)
+        uniq_key, c_hash, item_dict = match
+
         conn.execute(
             "UPDATE findings SET review_status = ?, officer_note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?",
             (payload.review_status, payload.officer_note, reviewer, now, finding_id),
         )
+        _insert_history_row(
+            conn,
+            project_id=project_id,
+            finding_id=finding_id,
+            finding_key=uniq_key,
+            conclusion_hash=c_hash,
+            rule_id=item_dict["rule_id"],
+            severity=item_dict["severity"],
+            title=item_dict["title"],
+            summary=item_dict["summary"],
+            review_status=payload.review_status,
+            officer_note=payload.officer_note,
+            reviewed_by=reviewer,
+            reviewed_at=now,
+            event_type="officer_review",
+            superseded_reason=None,
+            recorded_at=now,
+        )
         updated = conn.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
-    return FindingOut(**row_to_finding(updated))
+        res_item = _attach_review_history(conn, project_id, [row_to_finding(updated)])[0]
+    return FindingOut(**res_item)
 
 
 @app.get("/api/projects/{project_id}/export")
@@ -800,10 +1161,21 @@ def export_report(project_id: int, format: str = "pdf", _: dict = Depends(requir
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found")
         docs = [dict(r) for r in conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()]
-        findings = [row_to_finding(r) for r in conn.execute("SELECT * FROM findings WHERE project_id = ?", (project_id,)).fetchall()]
+        findings = _attach_review_history(
+            conn,
+            project_id,
+            [row_to_finding(r) for r in conn.execute("SELECT * FROM findings WHERE project_id = ?", (project_id,)).fetchall()],
+        )
+        history_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM finding_review_history WHERE project_id = ? ORDER BY id DESC",
+                (project_id,),
+            ).fetchall()
+        ]
 
     if format == "json":
-        return {"project": dict(proj), "documents": docs, "findings": findings}
+        return {"project": dict(proj), "documents": docs, "findings": findings, "review_history": history_rows}
 
     out_path = EXPORT_DIR / f"audit_report_project_{project_id}.pdf"
     export_audit_pdf(out_path, dict(proj), docs, findings)

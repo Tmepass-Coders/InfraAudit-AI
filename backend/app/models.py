@@ -99,6 +99,24 @@ class FactPatch(BaseModel):
     uncertain: Optional[bool] = None
 
 
+class ReviewHistoryEntry(BaseModel):
+    id: int
+    project_id: int
+    finding_id: Optional[int] = None
+    finding_key: str
+    rule_id: str
+    severity: str
+    title: str
+    summary: str
+    review_status: ReviewStatus
+    officer_note: str = ""
+    reviewed_by: Optional[str] = None
+    reviewed_at: Optional[str] = None
+    event_type: str
+    superseded_reason: Optional[str] = None
+    recorded_at: str
+
+
 class FindingOut(BaseModel):
     id: int
     project_id: int
@@ -117,6 +135,7 @@ class FindingOut(BaseModel):
     reviewed_by: Optional[str] = None
     reviewed_at: Optional[str] = None
     created_at: str
+    review_history: list[ReviewHistoryEntry] = Field(default_factory=list)
 
 
 class OfficerOut(BaseModel):

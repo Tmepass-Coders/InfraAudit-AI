@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -117,6 +118,188 @@ def _group_facts(facts: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]
             matched_group["facts"].append(fact)
 
     return {g["key"]: g["facts"] for g in groups}
+
+
+_GRAND_TOTAL_RE = re.compile(
+    r"\b(grand\s+total|overall\s+total|total\s+boq|net\s+total|gross\s+total|total\s+structures\s+boq|total\s+cost\s+of\s+work)\b",
+    re.IGNORECASE,
+)
+_SUBTOTAL_RE = re.compile(
+    r"\b(sub[\s\-]*total|section\s+total|part\s+total|total\s+(?:of|for)\s+(?:section|part))\b"
+    r"|\btotal\b.*\b(section|part)\s+[a-z0-9ivx]+\b",
+    re.IGNORECASE,
+)
+_CUMULATIVE_GRAND_RE = re.compile(
+    r"^total(?:\s+amount|\s+rs\.?|\s*\([a-z\s\+]+\))?$",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_TOTAL_RE = re.compile(
+    r"\b(incl(?:uding|\.)?|carried\s+forward|brought\s+forward|cumulative|escalation|cess|gst|contingenc|adjustment|provisional)\b"
+    r"|\([a-z]\+[a-z0-9\+]+",
+    re.IGNORECASE,
+)
+
+
+def _line_effective_amount(item: dict[str, Any]) -> Optional[float]:
+    if item.get("computed_amount") is not None:
+        return float(item["computed_amount"])
+    if item.get("stated_amount") is not None:
+        return float(item["stated_amount"])
+    return None
+
+
+def _evaluate_boq_sheet_totals(
+    doc_id: int,
+    doc_name: str,
+    sheet_name: str,
+    sheet_items: list[dict[str, Any]],
+    tol: float,
+) -> list[FindingDraft]:
+    """Audit section subtotals, grand totals, and ambiguous total rows without double-counting."""
+    findings: list[FindingDraft] = []
+    ordered = sorted(sheet_items, key=lambda x: int(x.get("row_number") or 0))
+    total_count = sum(1 for it in ordered if it.get("is_total_row"))
+    if total_count == 0:
+        return findings
+
+    has_lines_after: list[bool] = [False] * len(ordered)
+    seen_line_after = False
+    for idx in range(len(ordered) - 1, -1, -1):
+        has_lines_after[idx] = seen_line_after
+        it = ordered[idx]
+        if not it.get("is_total_row") and _line_effective_amount(it) is not None:
+            seen_line_after = True
+
+    all_line_sum = 0.0
+    all_line_count = 0
+    sec_line_sum = 0.0
+    sec_line_count = 0
+    sections_closed = 0
+    sec_has_ref_or_gap = False
+    sheet_has_ref_or_gap = False
+
+    def _make_evidence(tr: dict[str, Any], raw_val: str, norm_val: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "document_id": doc_id,
+                "document_name": doc_name,
+                "doc_type": "boq",
+                "page_number": 1,
+                "cell_ref": tr["cell_ref"],
+                "raw_value": raw_val,
+                "normalized_value": norm_val,
+                "snippet": tr["source_snippet"],
+            }
+        ]
+
+    for idx, item in enumerate(ordered):
+        if not item.get("is_total_row"):
+            eff = _line_effective_amount(item)
+            snippet = str(item.get("source_snippet") or "")
+            if "#REF!" in snippet or (item.get("quantity") is not None and eff is None):
+                sec_has_ref_or_gap = True
+                sheet_has_ref_or_gap = True
+            if eff is not None:
+                all_line_sum += eff
+                all_line_count += 1
+                sec_line_sum += eff
+                sec_line_count += 1
+            continue
+
+        stated = item.get("stated_amount")
+        if stated is None:
+            continue
+
+        desc = str(item.get("description") or "").strip()
+        desc_l = desc.lower()
+
+        is_ambiguous = False
+        ambiguity_reason = ""
+        expected_sum: Optional[float] = None
+        scope_label = "sheet total"
+
+        if _AMBIGUOUS_TOTAL_RE.search(desc):
+            is_ambiguous = True
+            ambiguity_reason = "Description indicates cumulative/inclusive adjustments beyond direct sheet line items."
+        elif _GRAND_TOTAL_RE.search(desc):
+            if has_lines_after[idx] or all_line_count == 0 or sheet_has_ref_or_gap:
+                is_ambiguous = True
+                ambiguity_reason = "Grand total scope is incomplete or followed by additional line items."
+            else:
+                expected_sum = round(all_line_sum, 2)
+                scope_label = "grand total"
+        elif _SUBTOTAL_RE.search(desc):
+            if sec_line_count == 0 or sec_has_ref_or_gap:
+                is_ambiguous = True
+                ambiguity_reason = "Section subtotal has no clean contiguous block of line items above it."
+            else:
+                expected_sum = round(sec_line_sum, 2)
+                scope_label = "section subtotal"
+        else:
+            if sections_closed == 0 and sec_line_count > 0 and has_lines_after[idx] and not sec_has_ref_or_gap:
+                expected_sum = round(sec_line_sum, 2)
+                scope_label = "section subtotal"
+            elif total_count == 1 and all_line_count > 0 and not has_lines_after[idx] and not sheet_has_ref_or_gap:
+                expected_sum = round(all_line_sum, 2)
+                scope_label = "sheet total"
+            elif (
+                sections_closed >= 2
+                and sec_line_count == 0
+                and not has_lines_after[idx]
+                and not sheet_has_ref_or_gap
+                and bool(_CUMULATIVE_GRAND_RE.match(desc_l))
+            ):
+                expected_sum = round(all_line_sum, 2)
+                scope_label = "grand total"
+            else:
+                is_ambiguous = True
+                ambiguity_reason = (
+                    "Multi-total sheet row does not unambiguously identify whether it covers a section subtotal or grand total."
+                )
+
+        if is_ambiguous or expected_sum is None:
+            findings.append(
+                FindingDraft(
+                    rule_id="NEXT-002",
+                    category="BOQ Arithmetic",
+                    severity="Advisory",
+                    title=f"Ambiguous BOQ total scope ({item['cell_ref']})",
+                    summary=f"Row '{desc}' on sheet '{sheet_name}' states {stated:,.2f}. {ambiguity_reason}",
+                    structure_key=item["cell_ref"],
+                    chainage_display=None,
+                    suggested_action="Verify referenced section rows or formula range manually before approving.",
+                    clause_ref=None,
+                    evidence=_make_evidence(item, f"Stated {stated:,.2f}", "Scope ambiguous — review"),
+                )
+            )
+        else:
+            diff = round(abs(expected_sum - stated), 2)
+            if diff > tol:
+                findings.append(
+                    FindingDraft(
+                        rule_id="NEXT-002",
+                        category="BOQ Arithmetic",
+                        severity="Critical",
+                        title=f"BOQ {scope_label} mismatch ({item['cell_ref']})",
+                        summary=(
+                            f"Sheet '{sheet_name}' {scope_label} expected {expected_sum:,.2f} from applicable line items, "
+                            f"but '{desc}' states {stated:,.2f} (difference: {diff:,.2f})."
+                        ),
+                        structure_key=item["cell_ref"],
+                        chainage_display=None,
+                        suggested_action=f"Reconcile BOQ {scope_label} against its constituent line items.",
+                        clause_ref=None,
+                        evidence=_make_evidence(item, f"Stated {stated:,.2f}", f"Expected {expected_sum:,.2f}"),
+                    )
+                )
+
+        if scope_label == "section subtotal" or (is_ambiguous and sec_line_count > 0):
+            sec_line_sum = 0.0
+            sec_line_count = 0
+            sec_has_ref_or_gap = False
+            sections_closed += 1
+
+    return findings
 
 
 def run_validation(
@@ -361,24 +544,19 @@ def run_validation(
 
     # 4. BOQ Arithmetic Checks (NEXT-001 & NEXT-002)
     boq_doc_map = {d["id"]: d for d in documents}
-    line_sum_by_sheet: dict[tuple[int, str], float] = defaultdict(float)
-    total_rows_by_sheet: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
+    items_by_sheet: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
 
     for item in boq_items:
         doc = boq_doc_map.get(item["document_id"], {})
         doc_name = doc.get("filename", f"boq-{item['document_id']}")
+        items_by_sheet[(item["document_id"], item["sheet_name"])].append(item)
         if item.get("is_total_row"):
-            total_rows_by_sheet[(item["document_id"], item["sheet_name"])].append(item)
             continue
 
         qty = item.get("quantity")
         rate = item.get("rate")
         stated = item.get("stated_amount")
         computed = item.get("computed_amount")
-        if computed is not None:
-            line_sum_by_sheet[(item["document_id"], item["sheet_name"])] += computed
-        elif stated is not None:
-            line_sum_by_sheet[(item["document_id"], item["sheet_name"])] += stated
 
         if rule_enabled("NEXT-001") and computed is not None and stated is not None:
             diff = round(abs(computed - stated), 2)
@@ -414,45 +592,13 @@ def run_validation(
                 )
 
     if rule_enabled("NEXT-002"):
-        for (doc_id, sheet_name), t_rows in total_rows_by_sheet.items():
+        tol = float(rules.get("NEXT-002", {}).get("tolerance_inr", BOQ_AMOUNT_TOLERANCE_INR))
+        for (doc_id, sheet_name), sheet_items in items_by_sheet.items():
             doc = boq_doc_map.get(doc_id, {})
             doc_name = doc.get("filename", f"boq-{doc_id}")
-            expected_sum = round(line_sum_by_sheet.get((doc_id, sheet_name), 0.0), 2)
-            tol = rules.get("NEXT-002", {}).get("tolerance_inr", BOQ_AMOUNT_TOLERANCE_INR)
-            for tr in t_rows:
-                stated = tr.get("stated_amount")
-                if stated is None:
-                    continue
-                diff = round(abs(expected_sum - stated), 2)
-                if diff > tol:
-                    findings.append(
-                        FindingDraft(
-                            rule_id="NEXT-002",
-                            category="BOQ Arithmetic",
-                            severity="Critical",
-                            title=f"BOQ sheet total mismatch ({tr['cell_ref']})",
-                            summary=(
-                                f"Sheet '{sheet_name}' line items sum to {expected_sum:,.2f}, "
-                                f"but '{tr['description']}' states {stated:,.2f} (difference: {diff:,.2f})."
-                            ),
-                            structure_key=tr["cell_ref"],
-                            chainage_display=None,
-                            suggested_action="Reconcile BOQ subtotal/grand total against individual line items.",
-                            clause_ref=None,
-                            evidence=[
-                                {
-                                    "document_id": doc_id,
-                                    "document_name": doc_name,
-                                    "doc_type": "boq",
-                                    "page_number": 1,
-                                    "cell_ref": tr["cell_ref"],
-                                    "raw_value": f"Stated {stated:,.2f}",
-                                    "normalized_value": f"Sum {expected_sum:,.2f}",
-                                    "snippet": tr["source_snippet"],
-                                }
-                            ],
-                        )
-                    )
+            findings.extend(
+                _evaluate_boq_sheet_totals(doc_id, doc_name, sheet_name, sheet_items, tol)
+            )
 
     # 5. Document revision consistency (NEXT-003)
     if rule_enabled("NEXT-003"):
@@ -491,9 +637,43 @@ def run_validation(
                 )
             )
 
-    # 3b. Warn explicitly if scanned/raster PDF pages had no selectable text and OCR was unavailable
+    # 3b. Warn explicitly if documents failed, used unsupported format, or had raster/scanned pages
     for d in documents:
         pm = d.get("parse_method") or ""
+        status = d.get("status") or ""
+        if status in {"failed", "unsupported_format"}:
+            findings.append(
+                FindingDraft(
+                    rule_id="CORE-005",
+                    category="Extraction Quality",
+                    severity="Major",
+                    title=f"Document skipped ({status}) — {d['filename']}",
+                    summary=(
+                        f"Document '{d['filename']}' ({d['doc_type']}) could not be parsed cleanly "
+                        f"(status: {status}, detail: {pm or 'unsupported file type/type mismatch'}). "
+                        "Remaining package documents were still processed."
+                    ),
+                    structure_key=f"doc-{d['id']}",
+                    chainage_display=None,
+                    suggested_action=(
+                        "Verify file integrity and matching Document Type (PDF for DPR/Schedule/GAD, XLSX/XLSM for BOQ), then re-upload and reprocess."
+                    ),
+                    clause_ref=None,
+                    evidence=[
+                        {
+                            "document_id": d["id"],
+                            "document_name": d["filename"],
+                            "doc_type": d["doc_type"],
+                            "page_number": 1,
+                            "revision": d.get("revision"),
+                            "raw_value": status,
+                            "normalized_value": pm or status,
+                            "snippet": f"Document {d['filename']} marked '{status}' ({pm or 'unsupported'}).",
+                        }
+                    ],
+                )
+            )
+            continue
         if "ocr_candidates=" in pm:
             findings.append(
                 FindingDraft(

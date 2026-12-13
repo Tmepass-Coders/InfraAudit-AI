@@ -16,18 +16,29 @@ STRUCTURE_ALIASES: dict[str, str] = {
     "culvert": "culvert",
     "vup": "vup",
     "vehicular underpass": "vup",
+    "vehicle underpass": "vup",
     "lvup": "lvup",
     "light vehicular underpass": "lvup",
+    "light vehicle underpass": "lvup",
+    "svup": "svup",
+    "small vehicular underpass": "svup",
+    "small vehicle underpass": "svup",
     "pup": "pup",
     "pedestrian underpass": "pup",
+    "cattle/ pedestrian underpass": "pup",
     "rob": "rob",
     "road over bridge": "rob",
     "rub": "rub",
     "road under bridge": "rub",
     "flyover": "flyover",
+    "fob": "fob",
+    "foot over bridge": "fob",
+    "canal syphon": "canal_syphon",
     "carriageway": "carriageway",
     "main carriageway": "carriageway",
 }
+
+_GENERIC_ROAD_TYPES = {"carriageway"}
 
 STRUCTURE_DISPLAY: dict[str, str] = {
     "minor_bridge": "Minor Bridge",
@@ -37,10 +48,13 @@ STRUCTURE_DISPLAY: dict[str, str] = {
     "culvert": "Culvert",
     "vup": "VUP",
     "lvup": "LVUP",
+    "svup": "SVUP",
     "pup": "PUP",
     "rob": "ROB",
     "rub": "RUB",
     "flyover": "Flyover",
+    "fob": "FOB",
+    "canal_syphon": "Canal Syphon",
     "carriageway": "Carriageway",
 }
 
@@ -91,33 +105,67 @@ def format_chainage(meters: Optional[float]) -> Optional[str]:
     return f"{km}+{rem:06.2f}".rstrip("0").rstrip(".")
 
 
-def normalize_length_to_meters(raw: Optional[str]) -> Optional[float]:
-    """Convert dimension strings like '7500 mm', '7.5 m', or '2 x 10 m' into meters."""
-    if not raw:
-        return None
-    text = str(raw).strip()
-    m = LENGTH_RE.search(text)
-    if not m:
-        # Bare numeric value (only if pure number, assume meters with caller awareness)
-        bare = re.fullmatch(r"\d+(?:\.\d+)?", text)
-        if bare:
-            return round(float(bare.group(0)), 4)
-        return None
+BARE_LENGTH_PART_RE = re.compile(
+    r"^\s*(?:(\d+)\s*[xX×]\s*)?(\d+(?:\.\d+)?)\s*(mm|cm|m|mtr|mtrs|meter|meters|metre|metres|km)?\s*$",
+    re.IGNORECASE,
+)
 
-    multiplier = int(m.group(1)) if m.group(1) else 1
-    value = float(m.group(2))
-    unit = m.group(3).lower()
 
-    if unit == "mm":
+def _unit_to_meters(multiplier: float, value: float, unit: str) -> float:
+    u = unit.lower()
+    if u == "mm":
         meters = value / 1000.0
-    elif unit == "cm":
+    elif u == "cm":
         meters = value / 100.0
-    elif unit == "km":
+    elif u == "km":
         meters = value * 1000.0
     else:
         meters = value
+    return multiplier * meters
 
-    return round(multiplier * meters, 4)
+
+def normalize_length_to_meters(
+    raw: Optional[str], default_unit: Optional[str] = None
+) -> Optional[float]:
+    """Convert dimensions like '7500 mm', '7.5 m', or compound '4x30 + 4x35 + 4x30' into meters."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text or text in {"-", "NA", "N/A", "Nil"}:
+        return None
+
+    # Support compound '+'-separated span arrangements such as '4x30 + 4x35 + 4x30'
+    if "+" in text:
+        parts = [p.strip() for p in text.split("+") if p.strip()]
+        if len(parts) >= 2:
+            total = 0.0
+            for part in parts:
+                pm = BARE_LENGTH_PART_RE.match(part)
+                if not pm:
+                    total = -1.0
+                    break
+                unit = pm.group(3) or default_unit or "m"
+                cnt = float(pm.group(1)) if pm.group(1) else 1.0
+                total += _unit_to_meters(cnt, float(pm.group(2)), unit)
+            if total > 0:
+                return round(total, 4)
+
+    m = LENGTH_RE.search(text)
+    if m:
+        multiplier = float(m.group(1)) if m.group(1) else 1.0
+        return round(_unit_to_meters(multiplier, float(m.group(2)), m.group(3)), 4)
+
+    if default_unit:
+        pm = BARE_LENGTH_PART_RE.match(text)
+        if pm:
+            multiplier = float(pm.group(1)) if pm.group(1) else 1.0
+            return round(_unit_to_meters(multiplier, float(pm.group(2)), pm.group(3) or default_unit), 4)
+
+    # Bare numeric value (only if pure number, assume meters with caller awareness)
+    bare = re.fullmatch(r"\d+(?:\.\d+)?", text)
+    if bare:
+        return round(float(bare.group(0)), 4)
+    return None
 
 
 def normalize_structure_type(raw: Optional[str], strict: bool = False) -> Optional[str]:
@@ -126,9 +174,12 @@ def normalize_structure_type(raw: Optional[str], strict: bool = False) -> Option
     cleaned = re.sub(r"\s+", " ", raw.strip().lower())
     if cleaned in STRUCTURE_ALIASES:
         return STRUCTURE_ALIASES[cleaned]
-    for alias, canonical in sorted(STRUCTURE_ALIASES.items(), key=lambda kv: -len(kv[0])):
-        if re.search(rf"\b{re.escape(alias)}\b", cleaned):
-            return canonical
+    specific = [(a, c) for a, c in STRUCTURE_ALIASES.items() if c not in _GENERIC_ROAD_TYPES]
+    generic = [(a, c) for a, c in STRUCTURE_ALIASES.items() if c in _GENERIC_ROAD_TYPES]
+    for group in (specific, generic):
+        for alias, canonical in sorted(group, key=lambda kv: -len(kv[0])):
+            if re.search(rf"\b{re.escape(alias)}(?:es|s)?\b", cleaned):
+                return canonical
     if strict:
         return None
     return re.sub(r"[^a-z0-9]+", "_", cleaned).strip("_") or None

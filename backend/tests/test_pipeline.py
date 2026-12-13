@@ -585,3 +585,328 @@ def test_chunked_upload_reassembles_and_processes_pdf(isolated_env):
         f"/api/projects/{proj_id}/documents/{doc_id}/pages/1/preview", headers=headers
     )
     assert prev.status_code == 200 and prev.content[:4] == b"\x89PNG"
+
+
+def test_split_span_nos_x_length_columns():
+    from app.parsers.pdf_parser import ParsedPDF, ParsedPDFPage, ParsedTable
+    from app.services.extractor import extract_facts_from_pdf
+
+    page = ParsedPDFPage(
+        page_number=40,
+        width=595.0,
+        height=842.0,
+        text="Minor Bridge",
+        tables=[
+            ParsedTable(
+                page_number=40,
+                table_index=1,
+                headers=["Sr. No.", "Design Chainage (Km)", "Proposed Span Arrangement Nos.", "x", "Span (m)", "Width (m)"],
+                rows=[["1", "119+192", "2", "x", "7.0", "33.0"]],
+            )
+        ],
+    )
+    parsed = ParsedPDF(filename="schb.pdf", page_count=1, pages=[page], parse_method="pymupdf+pdfplumber")
+    facts = extract_facts_from_pdf(parsed)
+    assert len(facts) == 1
+    assert facts[0].span_raw == "2 x 7.0"
+    assert facts[0].span_m == 14.0
+
+
+def _parse_boq_to_dicts(xlsx_path: Path, doc_id: int = 1) -> tuple[list[dict], list[dict]]:
+    from app.parsers.boq_parser import parse_boq_excel
+
+    parsed_rows, _ = parse_boq_excel(xlsx_path)
+    items = [
+        {
+            "id": i,
+            "document_id": doc_id,
+            "sheet_name": r.sheet_name,
+            "row_number": r.row_number,
+            "item_code": r.item_code,
+            "description": r.description,
+            "quantity": r.quantity,
+            "rate": r.rate,
+            "stated_amount": r.stated_amount,
+            "computed_amount": r.computed_amount,
+            "is_total_row": int(r.is_total_row),
+            "cell_ref": r.cell_ref,
+            "source_snippet": r.source_snippet,
+        }
+        for i, r in enumerate(parsed_rows, 1)
+    ]
+    docs = [{"id": doc_id, "filename": xlsx_path.name, "doc_type": "boq", "revision": "R1"}]
+    return items, docs
+
+
+def test_boq_sections_subtotals_grand_total_and_ambiguous_scope(tmp_path: Path):
+    import openpyxl
+    from app.services.validator import run_validation
+
+    def _build_two_sec_wb(path: Path, sub_a: float, sub_b: float, grand: float, extra_ambiguous: bool = False):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "BOQ"
+        ws.append(["Item Code", "Description", "Unit", "Quantity", "Rate", "Amount"])
+        ws.append(["1.1", "Excavation", "cum", 10, 100, 1000])
+        ws.append(["1.2", "Embankment", "cum", 20, 100, 2000])
+        ws.append(["", "Sub-total Section A", "", None, None, sub_a])
+        ws.append(["2.1", "PCC M15", "cum", 40, 100, 4000])
+        ws.append(["2.2", "RCC M30", "cum", 50, 100, 5000])
+        ws.append(["", "Sub-total Section B", "", None, None, sub_b])
+        ws.append(["", "Grand Total", "", None, None, grand])
+        if extra_ambiguous:
+            ws.append(["", "Total Project Cost (incl. escalation & GST)", "", None, None, grand + 500])
+        wb.save(path)
+
+    # 1. Correct 2-section workbook -> ZERO findings
+    ok_wb = tmp_path / "ok.xlsx"
+    _build_two_sec_wb(ok_wb, sub_a=3000, sub_b=9000, grand=12000)
+    items, docs = _parse_boq_to_dicts(ok_wb)
+    assert run_validation([], items, docs) == []
+
+    # 2. Wrong Section A subtotal only -> 1 Critical on Section A
+    bad_sub = tmp_path / "bad_sub.xlsx"
+    _build_two_sec_wb(bad_sub, sub_a=3500, sub_b=9000, grand=12000)
+    items, docs = _parse_boq_to_dicts(bad_sub)
+    f_sub = run_validation([], items, docs)
+    assert len(f_sub) == 1
+    assert f_sub[0].severity == "Critical" and "section subtotal mismatch" in f_sub[0].title.lower()
+    assert "3,000.00" in f_sub[0].summary and "3,500.00" in f_sub[0].summary
+
+    # 3. Wrong Grand Total only -> 1 Critical on Grand Total comparing against 12,000 (not double-counted 24,000)
+    bad_grand = tmp_path / "bad_grand.xlsx"
+    _build_two_sec_wb(bad_grand, sub_a=3000, sub_b=9000, grand=13500)
+    items, docs = _parse_boq_to_dicts(bad_grand)
+    f_grand = run_validation([], items, docs)
+    assert len(f_grand) == 1
+    assert f_grand[0].severity == "Critical" and "grand total mismatch" in f_grand[0].title.lower()
+    assert "12,000.00" in f_grand[0].summary and "13,500.00" in f_grand[0].summary
+
+    # 4. Ambiguous inclusive total row -> flagged as Advisory for review, NOT Critical mismatch
+    ambig_wb = tmp_path / "ambig.xlsx"
+    _build_two_sec_wb(ambig_wb, sub_a=3000, sub_b=9000, grand=12000, extra_ambiguous=True)
+    items, docs = _parse_boq_to_dicts(ambig_wb)
+    f_ambig = run_validation([], items, docs)
+    assert len(f_ambig) == 1
+    assert f_ambig[0].severity == "Advisory"
+    assert "ambiguous boq total scope" in f_ambig[0].title.lower()
+
+
+def test_review_preservation_and_audit_history_on_revalidation(isolated_env):
+    client, _ = isolated_env
+    headers = _login_demo(client)
+
+    demo = client.post("/api/demo/load", headers=headers)
+    assert demo.status_code == 200
+    pid = demo.json()["project_id"]
+
+    findings = client.get(f"/api/projects/{pid}/findings", headers=headers).json()
+    boq_tot = next(f for f in findings if f["rule_id"] == "NEXT-002")
+    core_001 = next(f for f in findings if f["rule_id"] == "CORE-001")
+
+    # 1. Review both an unrelated BOQ finding and CORE-001
+    r_boq = client.patch(
+        f"/api/findings/{boq_tot['id']}/review",
+        headers=headers,
+        json={"review_status": "accepted", "officer_note": "BOQ sheet mismatch confirmed"},
+    ).json()
+    r_core = client.patch(
+        f"/api/findings/{core_001['id']}/review",
+        headers=headers,
+        json={"review_status": "needs_investigation", "officer_note": "Checking 7.0 m vs 7.5 m with GAD"},
+    ).json()
+
+    # 2. Edit MNB-01 width in technical schedule to 7.2 m (evidence/conclusion changes, still CORE-001)
+    facts = client.get(f"/api/projects/{pid}/facts", headers=headers).json()
+    sched_mnb = next(f for f in facts if f["doc_type"] == "technical_schedule" and f["structure_id"] == "MNB-01")
+    assert client.patch(f"/api/facts/{sched_mnb['id']}", headers=headers, json={"width_raw": "7.2 m"}).status_code == 200
+
+    reval1 = client.post(f"/api/projects/{pid}/revalidate", headers=headers)
+    assert reval1.status_code == 200
+    assert reval1.json()["preserved_reviews"] >= 1
+    assert reval1.json()["reset_to_pending"] == 1
+
+    after1 = client.get(f"/api/projects/{pid}/findings", headers=headers).json()
+    boq_after = next(f for f in after1 if f["rule_id"] == "NEXT-002")
+    # Unchanged finding preserves decision, note, attribution, timestamp
+    assert boq_after["review_status"] == "accepted"
+    assert boq_after["officer_note"] == "BOQ sheet mismatch confirmed"
+    assert boq_after["reviewed_by"] == r_boq["reviewed_by"]
+    assert boq_after["reviewed_at"] == r_boq["reviewed_at"]
+
+    # Changed finding resets to pending_review and preserves prior decision in review_history
+    core_after = next(f for f in after1 if f["rule_id"] == "CORE-001")
+    assert core_after["review_status"] == "pending_review"
+    assert core_after["officer_note"] == ""
+    assert core_after["reviewed_by"] is None
+    assert core_after["reviewed_at"] is None
+    archived = [h for h in core_after["review_history"] if h["event_type"] == "superseded_by_revalidation"]
+    assert len(archived) == 1
+    assert archived[0]["review_status"] == "needs_investigation"
+    assert archived[0]["officer_note"] == "Checking 7.0 m vs 7.5 m with GAD"
+    assert archived[0]["reviewed_by"] == r_core["reviewed_by"]
+    assert archived[0]["reviewed_at"] == r_core["reviewed_at"]
+
+    # 3. Officer reviews updated CORE-001, then resolves it completely (7.5 m)
+    client.patch(
+        f"/api/findings/{core_after['id']}/review",
+        headers=headers,
+        json={"review_status": "accepted", "officer_note": "Confirmed correction needed to 7.5 m"},
+    )
+    assert client.patch(f"/api/facts/{sched_mnb['id']}", headers=headers, json={"width_raw": "7.5 m"}).status_code == 200
+    reval2 = client.post(f"/api/projects/{pid}/revalidate", headers=headers)
+    assert reval2.status_code == 200 and reval2.json()["resolved_archived"] >= 1
+
+    hist = client.get(f"/api/projects/{pid}/review-history", headers=headers).json()
+    assert any(h["event_type"] == "resolved_on_revalidation" and h["rule_id"] == "CORE-001" for h in hist)
+
+
+def test_revalidation_transactional_and_legacy_db_compat(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    import sqlite3
+    from app import db, main
+
+    client, _ = isolated_env
+    headers = _login_demo(client)
+    demo = client.post("/api/demo/load", headers=headers).json()
+    pid = demo["project_id"]
+
+    findings = client.get(f"/api/projects/{pid}/findings", headers=headers).json()
+    fid = findings[0]["id"]
+    client.patch(
+        f"/api/findings/{fid}/review",
+        headers=headers,
+        json={"review_status": "accepted", "officer_note": "Keep on rollback"},
+    )
+
+    # Simulate legacy DB lacking finding_review_history table
+    with sqlite3.connect(db.DB_PATH) as raw:
+        raw.execute("DROP TABLE finding_review_history")
+
+    # Opening connection migrates table seamlessly and rollback preserves state on error
+    def _boom(*_a, **_kw):
+        raise RuntimeError("simulated validation failure")
+
+    monkeypatch.setattr(main, "run_validation", _boom)
+    with pytest.raises(RuntimeError):
+        client.post(f"/api/projects/{pid}/revalidate", headers=headers)
+
+    monkeypatch.undo()
+    still_there = client.get(f"/api/projects/{pid}/findings", headers=headers).json()
+    kept = next(f for f in still_there if f["id"] == fid)
+    assert kept["review_status"] == "accepted"
+    assert kept["officer_note"] == "Keep on rollback"
+
+
+def test_difficult_or_unsupported_docs_isolated_and_package_continues(isolated_env):
+    client, fixtures_dir = isolated_env
+    headers = _login_demo(client)
+    pid = client.post(
+        "/api/projects",
+        json={"name": "Partial Failure Recovery", "highway_code": "NH-753B"},
+        headers=headers,
+    ).json()["id"]
+
+    # 1. Valid DPR PDF
+    with (fixtures_dir / "synthetic_dpr_report.pdf").open("rb") as fh:
+        assert (
+            client.post(
+                f"/api/projects/{pid}/documents",
+                data={"doc_type": "dpr_report", "revision": "R1"},
+                files={"file": ("synthetic_dpr_report.pdf", fh, "application/pdf")},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+    # 2. Corrupt PDF
+    assert (
+        client.post(
+            f"/api/projects/{pid}/documents",
+            data={"doc_type": "technical_schedule", "revision": "R1"},
+            files={"file": ("corrupt_schedule.pdf", b"%PDF-1.4\nbad-corrupt-bytes", "application/pdf")},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+    # 3. Unsupported KMZ format
+    assert (
+        client.post(
+            f"/api/projects/{pid}/documents",
+            data={"doc_type": "other"},
+            files={"file": ("alignment.kmz", b"PK\x03\x04dummy", "application/octet-stream")},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+
+    proc = client.post(f"/api/projects/{pid}/process", headers=headers)
+    assert proc.status_code == 200, proc.text
+    summary = proc.json()
+    assert summary["documents_succeeded"] == 1
+    assert summary["documents_failed"] == 1
+    assert summary["documents_unsupported"] == 1
+    assert summary["facts_extracted"] >= 1
+
+    docs = client.get(f"/api/projects/{pid}/documents", headers=headers).json()
+    status_by_name = {d["filename"]: d["status"] for d in docs}
+    assert status_by_name == {
+        "synthetic_dpr_report.pdf": "processed",
+        "corrupt_schedule.pdf": "failed",
+        "alignment.kmz": "unsupported_format",
+    }
+
+    findings = client.get(f"/api/projects/{pid}/findings", headers=headers).json()
+    titles = " | ".join(f["title"] for f in findings)
+    assert "Document skipped (failed) — corrupt_schedule.pdf" in titles
+    assert "Document skipped (unsupported_format) — alignment.kmz" in titles
+
+
+def test_chunk_retry_idempotent_and_hosted_size_cap(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    client, fixtures_dir = isolated_env
+    headers = _login_demo(client)
+    pid = client.post(
+        "/api/projects",
+        json={"name": "Chunk Retry & Cap Test", "highway_code": "NH-48"},
+        headers=headers,
+    ).json()["id"]
+
+    pdf_bytes = (fixtures_dir / "synthetic_dpr_report.pdf").read_bytes()
+    half = len(pdf_bytes) // 2
+    uid = "retry-chunk-001"
+
+    # Simulate sending chunk 0 twice (retry) then chunk 1
+    for idx, data_part in [(0, pdf_bytes[:half]), (0, pdf_bytes[:half]), (1, pdf_bytes[half:])]:
+        r = client.post(
+            f"/api/projects/{pid}/documents/chunks",
+            data={"upload_id": uid, "chunk_index": idx, "total_chunks": 2},
+            files={"chunk": (f"p{idx}", data_part, "application/octet-stream")},
+            headers=headers,
+        )
+        assert r.status_code == 200
+
+    done = client.post(
+        f"/api/projects/{pid}/documents/complete",
+        json={
+            "upload_id": uid,
+            "filename": "synthetic_dpr_report.pdf",
+            "doc_type": "dpr_report",
+            "revision": "R1",
+            "total_chunks": 2,
+        },
+        headers=headers,
+    )
+    assert done.status_code == 200
+    proc = client.post(f"/api/projects/{pid}/process", headers=headers)
+    assert proc.status_code == 200 and proc.json()["facts_extracted"] >= 1
+
+    # Verify hosted 25 MB limit enforcement when VERCEL=1
+    from app import main
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr(main, "MAX_HOSTED_DOCUMENT_BYTES", 1024)
+    big = client.post(
+        f"/api/projects/{pid}/documents",
+        data={"doc_type": "dpr_report"},
+        files={"file": ("too_big.pdf", b"x" * 2048, "application/pdf")},
+        headers=headers,
+    )
+    assert big.status_code == 413
+    assert "25 MB hosted Vercel limit" in big.json()["detail"]

@@ -10,9 +10,9 @@ FastAPI Backend (Vercel Python Service / localhost:8000)
    ├── Parsers: PyMuPDF (text + bbox), pdfplumber (tables), openpyxl (BOQ), Drawing/OCR hook
    ├── Normalizer: Chainage (12+450 / Km 12.450), Length (mm/cm/m/km, NxL), Structure IDs/Types
    ├── Extractor: Deterministic table/line extraction + facility-table filter + optional Ollama fallback
-   ├── Validator: Versioned deterministic rules (rules/validation_rules.json)
-   ├── Storage: Dual-mode — SQLite locally, Neon Postgres (with pg_advisory_lock DDL + document_blobs) on Vercel
-   └── Exporter: ReportLab Audit PDF (with officer attribution) + JSON bundle
+   ├── Validator: Versioned deterministic rules (rules/validation_rules.json; section/grand BOQ scoping)
+   ├── Storage: Dual-mode — SQLite locally, Neon Postgres (advisory-lock DDL, blobs, chunks, finding_review_history)
+   └── Exporter: ReportLab Audit PDF (with officer attribution & audit history) + JSON bundle
 ```
 
 ## 2. Validation Logic (`rules/validation_rules.json`)
@@ -26,35 +26,55 @@ FastAPI Backend (Vercel Python Service / localhost:8000)
 | `CORE-006` | Core | Chainage offset across documents for matched Structure ID (`tol = 5.0 m`) | `Critical` if offset > `50.0 m`, else `Major` |
 | `CORE-007` | Core | Structure classification mismatch across documents | `Major` |
 | `NEXT-001` | Next | BOQ line item arithmetic (`Quantity × Rate` vs `Stated Amount`, `tol = INR 1.0`) | `Major` |
-| `NEXT-002` | Next | BOQ sheet/grand total vs sum of line items (`tol = INR 1.0`) | `Critical` |
+| `NEXT-002` | Next | BOQ section subtotal & grand total vs applicable line items (`tol = INR 1.0`, no subtotal double-counting) | `Critical` (or `Advisory` for ambiguous/inclusive scope) |
 | `NEXT-003` | Next | Document revision mismatch across uploaded files | `Minor` |
 | `ADV-IRC-001` | Advanced | IRC/MoRTH geometric standard check | Disabled (`clause_verified: false`) until verified |
 
-## 3. Performance, Benchmark & Sample Observations
-Evaluated via `scripts/evaluate_prototype.py` against `fixtures/synthetic/ground_truth.json` (`synthetic_nh48_v1`: 4 documents — DPR Report PDF, Technical Schedule PDF, GAD Drawing PDF, and Excel BOQ):
-- **End-to-end parse + extract + validate time (synthetic):** `40.9 ms` (deterministic path, Ollama disabled)
-- **Expected ground-truth structure facts:** `6` | **Exact matches:** `6` (**Fact Recall = `1.0`**)
-- **Expected discrepancy rule classes:** `6` (`CORE-001`, `CORE-003`, `CORE-004`, `NEXT-001`, `NEXT-002`, `NEXT-003`)
-- **Detected discrepancy rule classes:** `6` (**Precision = `1.0`**, **Recall = `1.0`**)
-- **Automated Pytest suite (`backend/tests/test_pipeline.py`):** **13 passed** (normalizers & odd chainages, officer auth + `HttpOnly` cookie & `?token=` URL rejection, E2E pipeline, demo loader, chainage/type/revision mismatch rules, multipage tables, raster/scanned PDF explicit `CORE-005` warning, Schedule C facility filtering, CAD `PyMuPDF` fallback when `pdfplumber` fails, and BOQ column-index subheader + dimension-total filtering).
-- **Local Official NHAI Sample Package Run (`NH-753B` — outputs kept local & gitignored):**
-  - `Draft DPR (Main Report)-R1.pdf` (`77` pages): `160` facts
-  - `Schedule B (NH-753B).pdf` (`61` pages): `391` facts
-  - `Schedule C (NH-753B).pdf` (`24` pages): `2` facts — non-structure road-marking/signage/plantation filter reduced false positives from `16` to `2` valid `Design Chainage` records on p.17
-  - `Cost Estimate - Road works (R4).xlsx` (`74` sheets): `2,447` BOQ rows (`0` column-number `NEXT-001` false positives after skipping index subheaders and `Normative` sheet dimension totals)
-  - `NH 753B TCS -02-09-2026.pdf` (`20` pages, AutoCAD vector PDF): parsed cleanly in `29.77 s` via `PyMuPDF` fallback after `pdfplumber`/`pdfminer` raised `PdfminerException`
-  - **Combined 4-file core package (`22.86 s` total):** `553` structure facts, `2,447` BOQ items, `1,007` findings (`24` Critical, `388` Major, `42` Minor, `553` Advisory; rule counts: `CORE-001`: `6`, `CORE-003`: `388`, `CORE-004`: `41`, `CORE-005`: `553`, `NEXT-001`: `0`, `NEXT-002`: `18` mostly `RECAP (HAM)`/`RECAP (EPC)` summary sheets, `NEXT-003`: `1`).
-- **Live Vercel Production Deployment (`https://infraaudit-ai.vercel.app`):** Verified in fresh incognito headless Chrome + API checks: `HttpOnly` cookie login, `?token=` URL query rejection (`401`), `POST /api/demo/load`, all 3 `CORE-001` highlighted PNG previews (`0` tokens in `img` src URLs), officer review attribution, ReportLab PDF export, and `0` error logs via `vercel logs`.
+## 3. Performance, Benchmarks & Sample Observations
 
-> Note: Benchmark precision/recall (`1.0`) reflects the **synthetic** NH-48 fixture ground truth. On real multi-volume `NH-753B` documents, heterogeneous Schedule B appendix tables and narrative DPR tables currently produce high `CORE-003` (`388`) and `CORE-005` (`553`) triage volume, highlighting the need for per-schedule schema calibration alongside manual verification before citing real precision/recall.
+### 3A. Synthetic Benchmark (Isolated Toy Fixture)
+Evaluated via `scripts/evaluate_prototype.py` against `fixtures/synthetic/ground_truth.json` (`synthetic_nh48_v1`: 4 synthetic files — DPR PDF, Schedule PDF, GAD PDF, and Excel BOQ):
+- **End-to-end parse + extract + validate time:** `~40–45 ms` (deterministic path, Ollama disabled)
+- **Ground-truth fact & finding metrics:** `6/6` structure facts (`Fact Recall = 1.0`), `6/6` discrepancy rule classes (`Precision = 1.0`, `Recall = 1.0`)
+- **Automated Pytest suite (`backend/tests/test_pipeline.py`):** **20 passed** — normalizers & odd chainages, officer auth + `HttpOnly` cookie & `?token=` rejection, E2E pipeline, demo loader, chainage/type/revision mismatch rules, multipage & split `Nos x Span` table extraction, raster/scanned PDF explicit warning, Schedule C facility filter, CAD `PyMuPDF` fallback, BOQ column-index / dimension-total filtering, **2-section BOQ subtotal + non-double-counted grand total + ambiguous `Advisory` scope**, **transactional officer review preservation & `finding_review_history` on revalidation (with SQLite/Postgres legacy migration checks)**, **corrupt/unsupported document isolation**, and **chunked upload retry idempotency + `VERCEL=1` `25 MB` HTTP `413` enforcement**.
+
+> **Important:** Synthetic benchmark `1.0` precision/recall applies only to the repository's constructed fixture. Real-sample performance is measured separately below.
+
+### 3B. Official NH-753B Source-Grounded Evaluation (Dev vs. Held-Out, Git-Ignored)
+Evaluated locally against a frozen `42`-case source-grounded benchmark built from official `NH-753B` documents (`20 dev` / `22 held_out`; `35` independent source inspection + `7` tool-output inspection; `33` source-verified + `9` marked `provisional_needs_engineer` pending domain-engineer confirmation; `data/nhai_samples/eval/` git-ignored):
+
+| Metric / Slice | Baseline (Pre-Tuning) | Post-Tuning (General Rules Only) |
+|---|---:|---:|
+| Package runtime (`162` PDF pp., `74` Excel sheets) | `25.17 s` | `26.31 s` (`23.28 s` / `607.5 MB` peak RSS in isolated benchmark) |
+| Extracted facts / Total findings | `553` facts / `1,005` findings | `279` facts / `275` findings (`CORE-005`: `553 → 61`, `CORE-003`: `388 → 189`) |
+| Overall case pass rate (`42` cases) | `12 / 42` (`28.6%`) | `34 / 42` (`81.0%`) |
+| Dev split pass rate (`20` cases) | `5 / 20` (`25.0%`) | `17 / 20` (`85.0%`) |
+| Held-out split pass rate (`22` cases) | `7 / 22` (`31.8%`) | `17 / 22` (`77.3%`) |
+| Finding-level Precision / Recall (All `42`) | `P = 0.167`, `R = 0.231` (`TP=3, FP=15, FN=10, TN=8`) | `P = 0.857`, `R = 0.462` (`TP=6, FP=1, FN=7, TN=23`) |
+| Finding-level Precision / Recall (Held-Out `22`) | `P = 0.000`, `R = 0.000` (`TP=0, FP=7, FN=6, TN=6`) | `P = 0.667`, `R = 0.333` (`TP=2, FP=1, FN=4, TN=12`) |
+
+- **Category pass rates (Post-Tuning):** `correct_match`: `8/8`, `missing_entry`: `8/8`, `unit_conversion`: `5/5`, `boq_arithmetic`: `5/5`, `ambiguous_record`: `7/8`, `real_mismatch`: `1/8`.
+- **Unresolved / Missed (`8` failed cases after tuning):**
+  - `1` held-out false positive (`NH-31`): `21` non-structure rows leaked from an un-excluded safety-barrier chapter section.
+  - `7` missed mismatches (`NH-09`, `NH-11`, `NH-12`, `NH-13`, `NH-14`, `NH-15`, `NH-16` — all marked `provisional_needs_engineer`): `2` exact `5.0 m` chainage-offset boundary cases (at tolerance limit), `3` Schedule-to-BOQ `Bridge` sheet dimension comparisons (out of current PDF-structure extractor scope), and `2` chapter summary-table total count comparisons.
+
+### 3C. Local Scale, Failure Isolation & Live Vercel Deployment Verification
+- **Local Scale Benchmarks (`resource.getrusage` max RSS):**
+  - Core `4`-file `NH-753B` package (`10.03 MB`, `162` PDF pp., `74` Excel sheets): **`23.28 s`**, peak RSS **`607.5 MB`**, `0` skipped OCR pages.
+  - `NH 753B - Pavement Design Report.pdf` (`6.64 MB`, `133` PDF pp.): **`18.25 s`**, peak RSS **`1,209.5 MB`**, `1` OCR-candidate page flagged, `54` facts.
+  - `NH 753B TCS -02-09-2026.pdf` (`4.64 MB`, `20` CAD vector pp.): **`35.86 s`** (`PyMuPDF` fallback), `1` OCR-candidate page flagged, `0` structure facts.
+  - `NH 753B - Plan & Profile.pdf` (`355.75 MB`, `83` vector CAD pp.): **`27.83 s`** in an isolated subprocess, peak RSS **`1,529.7 MB`**, `1` OCR-candidate page flagged, `114` facts (proves local streaming/PyMuPDF capability on multi-hundred-MB alignment drawings far beyond serverless RAM/body limits).
+- **Failure Isolation Verified Locally & on Live Vercel:** Uploading a corrupt PDF alongside an unsupported `.kmz` file and a valid Schedule PDF cleanly marks the corrupt PDF `failed`, marks `.kmz` `unsupported_format`, emits explicit `CORE-005` warnings for both, and completes validation on the valid PDF without aborting the package.
+- **Live Vercel Production Deployment (`https://infraaudit-ai.vercel.app`):**
+  - Verified against Neon Postgres in incognito Chrome + API E2E checks: officer auth (`HttpOnly` cookie), `?token=` rejection (`401`), synthetic demo load, highlighted PNG previews (`0` tokens in URLs), **edit + revalidation preserving unchanged officer reviews while recording `superseded_by_revalidation` in `finding_review_history`**, corrupt/unsupported document isolation, **browser `1 MB` chunked upload (`3.6 MB` in `4` parts) with simulated `HTTP 503` automatic retry (`(retry 1)`) recovery**, ReportLab PDF export, and `0` deployment error logs via `vercel logs`.
 
 ## 4. Honest Limitations
-1. **Unverified Real-World Precision/Recall Labels:** The 4-file `NH-753B` run confirms end-to-end throughput (`23.58 s` across `162` PDF pages + `74` Excel sheets) and cross-document/BOQ execution, while formal ground-truth precision/recall on `NH-753B` (plus vector-heavy `355 MB` Plan & Profile / `280 MB` Road Furniture drawings) requires engineer-labeled ground truth.
-2. **Scanned Pages & Handwritten/Raster CAD Drawings:** Local environment and Vercel serverless runtime do not run `tesseract` or `ollama`; when raster-only PDFs are uploaded without OCR, InfraAudit-AI flags them explicitly in both the document queue (`Raster / OCR needed`) and as a `CORE-005` `Major` extraction warning rather than silently skipping them.
-3. **IRC/MoRTH Clause Rules:** `ADV-IRC-001` is intentionally disabled until exact NHAI/IRC edition, clause numbers, and highway-class applicability conditions are curated and verified by a domain engineer.
-4. **Vercel Request Body & Runtime Limits:** Vercel Functions cap single HTTP requests at `4.5 MB`; InfraAudit-AI bypasses this for `3.5–25 MB` files via automatic `2 MB` browser chunked uploads assembled in Neon Postgres (`upload_chunks`), while massive `200+ MB` CAD/alignment drawings (`Plan & Profile` `355.75 MB`, `Road Furniture` `280.37 MB`) remain intended for the local `./scripts/run_dev.sh` runner.
+1. **Scoped Real-World Gaps (`81.0%` Case Accuracy / `9` Provisional Cases):** Nine benchmark labels remain `provisional_needs_engineer` until verified by an NHAI highway engineer; cross-checking narrative PDF structures against Excel `Bridge` cost sheets, summary table structure totals, and exact `5.0 m` boundary tolerances remain open recall gaps (`Recall = 0.462` overall, `0.333` held-out), alongside `1` safety-barrier table leak (`21` rows).
+2. **Scanned Pages & Handwritten/Raster CAD Drawings:** Neither the local PoC environment nor Vercel Serverless bundles `tesseract` or `ollama`; raster-only pages are explicitly surfaced in the UI (`Raster / OCR needed`) and logged as `CORE-005` extraction warnings instead of silently skipped.
+3. **IRC/MoRTH Clause Rules:** `ADV-IRC-001` remains intentionally disabled (`clause_verified: false`) until exact IRC/MoRTH editions, clauses, and applicability conditions are verified by a domain engineer.
+4. **Hosted Size Cap vs. Local Execution:** Vercel Serverless caps single request bodies at `4.5 MB` (client switches at `3.5 MB` to `1 MB` chunked parts with up to `3` automatic retries per chunk and `30 s` request timeout) and enforces a hard `25 MB` hosted file limit (`HTTP 413`). Initial `2 MB` chunk probes over WAN stalled against Neon Postgres (`HeadersTimeoutError` / `30 s` abort), so chunk size was tuned to `1 MB` (`2.3–3.9 s` per chunk live). Multi-hundred-MB CAD drawings (`355.75 MB` Plan & Profile) require the local `./scripts/run_dev.sh` runner.
 
 ## 5. Future Development
-- Benchmark and tune header/prose extractors across full official NHAI DPR + Schedule B + GAD + BOQ packages.
+- Add structural table vs. Excel `Bridge` sheet dimension cross-checks and chapter count reconciliation after NHAI domain-engineer confirmation of the `9` provisional labels.
 - Add verified IRC:SP:73 / IRC:SP:84 / IRC:SP:87 / MoRTH rule packs with exact clause citations and applicability filters.
-- Add Vercel Blob / chunked upload support for DPR volumes exceeding `4.5 MB`.
+- Optional direct-to-object-storage presigned uploads (e.g., Vercel Blob) if >`25 MB` hosted uploads are needed beyond the local runner.

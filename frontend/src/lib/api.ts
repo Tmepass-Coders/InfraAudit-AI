@@ -94,6 +94,24 @@ export interface EvidenceItem {
   bbox?: { x0: number; y0: number; x1: number; y1: number } | null;
 }
 
+export interface ReviewHistoryEntry {
+  id: number;
+  project_id: number;
+  finding_id: number | null;
+  finding_key: string;
+  rule_id: string;
+  severity: string;
+  title: string;
+  summary: string;
+  review_status: ReviewStatus;
+  officer_note: string;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  event_type: string;
+  superseded_reason: string | null;
+  recorded_at: string;
+}
+
 export interface Finding {
   id: number;
   project_id: number;
@@ -112,6 +130,7 @@ export interface Finding {
   reviewed_by: string | null;
   reviewed_at: string | null;
   created_at: string;
+  review_history?: ReviewHistoryEntry[];
 }
 
 export interface BOQItem {
@@ -322,7 +341,7 @@ export async function openAuthenticatedFile(
 }
 
 export const DIRECT_UPLOAD_MAX_BYTES = 3.5 * 1024 * 1024;
-export const CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
+export const CHUNK_SIZE_BYTES = 1 * 1024 * 1024;
 export const MAX_VERCEL_CHUNKED_BYTES = 25 * 1024 * 1024;
 
 export async function uploadProjectDocument(
@@ -330,7 +349,11 @@ export async function uploadProjectDocument(
   file: File,
   docType: DocumentType,
   revision?: string,
-  onChunkProgress?: (chunkNum: number, totalChunks: number) => void
+  onChunkProgress?: (
+    chunkNum: number,
+    totalChunks: number,
+    attempt?: number
+  ) => void
 ): Promise<ProjectDocument> {
   const cleanRev = revision?.trim() || "";
   if (file.size <= DIRECT_UPLOAD_MAX_BYTES) {
@@ -350,20 +373,49 @@ export async function uploadProjectDocument(
       ? crypto.randomUUID()
       : `up_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
+  const maxAttempts = 3;
   for (let i = 0; i < totalChunks; i++) {
-    onChunkProgress?.(i + 1, totalChunks);
     const start = i * CHUNK_SIZE_BYTES;
     const end = Math.min(file.size, start + CHUNK_SIZE_BYTES);
     const slice = file.slice(start, end);
-    const fd = new FormData();
-    fd.append("upload_id", uploadId);
-    fd.append("chunk_index", String(i));
-    fd.append("total_chunks", String(totalChunks));
-    fd.append("chunk", slice, `${file.name}.part${i}`);
-    await apiFetch(`/api/projects/${projectId}/documents/chunks`, {
-      method: "POST",
-      body: fd,
-    });
+
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      onChunkProgress?.(i + 1, totalChunks, attempt);
+      const fd = new FormData();
+      fd.append("upload_id", uploadId);
+      fd.append("chunk_index", String(i));
+      fd.append("total_chunks", String(totalChunks));
+      fd.append("chunk", slice, `${file.name}.part${i}`);
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30_000);
+        try {
+          await apiFetch(`/api/projects/${projectId}/documents/chunks`, {
+            method: "POST",
+            body: fd,
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : "";
+        // Do not retry auth or size errors
+        if (msg.includes("401") || msg.includes("413") || msg.includes("Officer")) {
+          throw err;
+        }
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+        }
+      }
+    }
+    if (lastErr) {
+      throw lastErr;
+    }
   }
 
   return apiFetch<ProjectDocument>(

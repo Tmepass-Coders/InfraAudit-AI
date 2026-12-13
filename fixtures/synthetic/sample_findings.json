@@ -169,11 +169,11 @@
     "rule_id": "NEXT-002",
     "category": "BOQ Arithmetic",
     "severity": "Critical",
-    "title": "BOQ sheet total mismatch (BOQ_Structures!F4)",
-    "summary": "Sheet 'BOQ_Structures' line items sum to 2,575,000.00, but 'Total Structures BOQ' states 2,650,000.00 (difference: 75,000.00).",
+    "title": "BOQ grand total mismatch (BOQ_Structures!F4)",
+    "summary": "Sheet 'BOQ_Structures' grand total expected 2,575,000.00 from applicable line items, but 'Total Structures BOQ' states 2,650,000.00 (difference: 75,000.00).",
     "structure_key": "BOQ_Structures!F4",
     "chainage_display": null,
-    "suggested_action": "Reconcile BOQ subtotal/grand total against individual line items.",
+    "suggested_action": "Reconcile BOQ grand total against its constituent line items.",
     "clause_ref": null,
     "evidence": [
       {
@@ -183,7 +183,7 @@
         "page_number": 1,
         "cell_ref": "BOQ_Structures!F4",
         "raw_value": "Stated 2,650,000.00",
-        "normalized_value": "Sum 2,575,000.00",
+        "normalized_value": "Expected 2,575,000.00",
         "snippet": "Row 4: [-] Total Structures BOQ | Unit=- | Qty=None | Rate=None | Stated=2650000.0"
       }
     ],
