@@ -27,12 +27,14 @@ import {
   DocumentType,
   exportReportUrl,
   ExtractedFact,
+  fetchAuthenticatedBlobUrl,
   fetchCurrentOfficer,
   Finding,
   getAuthToken,
   HealthStatus,
   logoutOfficer,
   OfficerProfile,
+  openAuthenticatedFile,
   pagePreviewUrl,
   Project,
   ProjectDocument,
@@ -63,6 +65,65 @@ const DOC_TYPE_LABEL: Record<DocumentType, string> = {
   boq: "BOQ (Excel)",
   other: "Other",
 };
+
+const MAX_VERCEL_UPLOAD_BYTES = 4.5 * 1024 * 1024;
+
+function AuthPreviewImage({
+  srcUrl,
+  alt,
+  className,
+}: {
+  srcUrl: string;
+  alt: string;
+  className?: string;
+}) {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    let activeUrl: string | null = null;
+    setObjectUrl(null);
+    setFailed(false);
+
+    fetchAuthenticatedBlobUrl(srcUrl)
+      .then((url) => {
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        activeUrl = url;
+        setObjectUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+
+    return () => {
+      cancelled = true;
+      if (activeUrl) URL.revokeObjectURL(activeUrl);
+    };
+  }, [srcUrl]);
+
+  if (failed) {
+    return (
+      <div className="w-full h-40 border border-slate-200 rounded bg-slate-100 flex items-center justify-center text-xs text-slate-500">
+        Preview unavailable for this page
+      </div>
+    );
+  }
+  if (!objectUrl) {
+    return (
+      <div className="w-full h-40 border border-slate-200 rounded bg-slate-50 flex items-center justify-center text-xs text-slate-400">
+        Loading highlighted PDF page...
+      </div>
+    );
+  }
+  return (
+    /* eslint-disable-next-line @next/next/no-img-element */
+    <img src={objectUrl} alt={alt} className={className} />
+  );
+}
 
 export default function HomePage() {
   const router = useRouter();
@@ -281,6 +342,17 @@ export default function HomePage() {
   async function handleUpload(e: React.FormEvent) {
     e.preventDefault();
     if (!activeProjectId || !uploadFile) return;
+    const isHostedVercel =
+      typeof window !== "undefined" &&
+      window.location.hostname !== "localhost" &&
+      window.location.hostname !== "127.0.0.1";
+    if (isHostedVercel && uploadFile.size > MAX_VERCEL_UPLOAD_BYTES) {
+      const sizeMb = (uploadFile.size / (1024 * 1024)).toFixed(1);
+      setErrorMsg(
+        `File "${uploadFile.name}" (${sizeMb} MB) exceeds Vercel's 4.5 MB serverless upload limit. Run locally via ./scripts/run_dev.sh for multi-hundred-page NHAI DPRs or upload smaller chapter extracts.`
+      );
+      return;
+    }
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -455,13 +527,23 @@ export default function HomePage() {
                 Load Synthetic Demo
               </button>
               {activeProjectId && (
-                <a
-                  href={exportReportUrl(activeProjectId, "pdf")}
+                <button
+                  type="button"
+                  onClick={() =>
+                    openAuthenticatedFile(
+                      exportReportUrl(activeProjectId, "pdf"),
+                      `audit_report_project_${activeProjectId}.pdf`
+                    ).catch((err) =>
+                      setErrorMsg(
+                        err instanceof Error ? err.message : "Export failed"
+                      )
+                    )
+                  }
                   className="inline-flex items-center gap-1.5 bg-[#0056b8] hover:bg-[#0153ab] text-white text-xs sm:text-sm font-medium px-3.5 py-1.5 rounded-[8.7px] transition-colors"
                 >
                   <Download className="w-4 h-4" />
                   Export PDF
-                </a>
+                </button>
               )}
               {officer && (
                 <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
@@ -821,6 +903,14 @@ export default function HomePage() {
                         }
                         className="w-full text-sm border border-slate-300 rounded-lg p-2"
                       />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        PDF, XLSX, or XLSM. Hosted Vercel demo enforces a 4.5 MB
+                        request limit; use{" "}
+                        <code className="bg-slate-100 px-1 rounded">
+                          ./scripts/run_dev.sh
+                        </code>{" "}
+                        locally for multi-hundred-page NHAI DPRs.
+                      </p>
                     </div>
                     <button
                       disabled={busy || !uploadFile}
@@ -854,10 +944,17 @@ export default function HomePage() {
                   >
                     <div>
                       <div className="font-medium">{d.filename}</div>
-                      <div className="text-xs text-slate-500">
-                        {DOC_TYPE_LABEL[d.doc_type]} •{" "}
-                        {d.revision ? `Rev ${d.revision}` : "No rev"} •{" "}
-                        {d.parse_method || "pending"}
+                      <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+                        <span>
+                          {DOC_TYPE_LABEL[d.doc_type]} •{" "}
+                          {d.revision ? `Rev ${d.revision}` : "No rev"} •{" "}
+                          {d.parse_method || "pending"}
+                        </span>
+                        {d.parse_method?.includes("ocr_candidates=") && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold">
+                            Raster / OCR needed
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-3">
@@ -1317,24 +1414,32 @@ export default function HomePage() {
                             </div>
                             {isPdf && activeProjectId && (
                               <div className="space-y-1.5">
-                                {/* eslint-disable-next-line @next/next/no-img-element */}
-                                <img
+                                <AuthPreviewImage
                                   alt={`${ev.document_name} page ${ev.page_number} highlighted evidence`}
-                                  src={pagePreviewUrl(activeProjectId, ev)}
+                                  srcUrl={pagePreviewUrl(activeProjectId, ev)}
                                   className="w-full max-h-72 object-contain border border-slate-300 rounded bg-white"
                                 />
-                                <a
-                                  href={`${documentFileUrl(
-                                    activeProjectId,
-                                    ev.document_id
-                                  )}#page=${ev.page_number}`}
-                                  target="_blank"
-                                  rel="noreferrer"
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openAuthenticatedFile(
+                                      documentFileUrl(
+                                        activeProjectId,
+                                        ev.document_id
+                                      )
+                                    ).catch((err) =>
+                                      setErrorMsg(
+                                        err instanceof Error
+                                          ? err.message
+                                          : "Unable to open PDF"
+                                      )
+                                    )
+                                  }
                                   className="inline-flex items-center gap-1 text-xs text-[#0F2942] underline"
                                 >
                                   <ExternalLink className="w-3 h-3" /> Open full
                                   PDF (p.{ev.page_number})
-                                </a>
+                                </button>
                               </div>
                             )}
                           </div>
@@ -1443,18 +1548,38 @@ export default function HomePage() {
                     and officer review notes.
                   </p>
                   <div className="flex flex-wrap gap-3">
-                    <a
-                      href={exportReportUrl(activeProject.id, "pdf")}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openAuthenticatedFile(
+                          exportReportUrl(activeProject.id, "pdf"),
+                          `audit_report_project_${activeProject.id}.pdf`
+                        ).catch((err) =>
+                          setErrorMsg(
+                            err instanceof Error ? err.message : "Export failed"
+                          )
+                        )
+                      }
                       className="inline-flex items-center gap-2 bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-medium px-4 py-2 rounded"
                     >
                       <Download className="w-4 h-4" /> Download Audit Report PDF
-                    </a>
-                    <a
-                      href={exportReportUrl(activeProject.id, "json")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openAuthenticatedFile(
+                          exportReportUrl(activeProject.id, "json"),
+                          `audit_report_project_${activeProject.id}.json`
+                        ).catch((err) =>
+                          setErrorMsg(
+                            err instanceof Error ? err.message : "Export failed"
+                          )
+                        )
+                      }
                       className="inline-flex items-center gap-2 border border-slate-300 hover:bg-slate-50 text-slate-800 text-sm font-medium px-4 py-2 rounded"
                     >
                       Download JSON Bundle
-                    </a>
+                    </button>
                   </div>
                 </>
               )}

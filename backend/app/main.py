@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 import pymupdf
@@ -43,6 +43,7 @@ from .parsers.drawing_parser import parse_drawing_pdf
 from .parsers.ocr_helper import get_ocr_capabilities
 from .parsers.pdf_parser import parse_pdf
 from .services.auth import (
+    SESSION_TTL_HOURS,
     create_session,
     hash_password,
     resolve_session,
@@ -128,22 +129,41 @@ def get_rules() -> dict:
     return _load_rules_manifest()
 
 
+SESSION_COOKIE_NAME = "infraaudit_session"
+
+
+def _set_session_cookie(response: Response, request: Request, token: str) -> None:
+    is_https = (
+        request.headers.get("x-forwarded-proto", "").lower() == "https"
+        or request.url.scheme == "https"
+    )
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_HOURS * 3600,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+
+
 def _extract_token(
     authorization: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
+    session_cookie: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> Optional[str]:
     if authorization and authorization.lower().startswith("bearer "):
         return authorization.split(" ", 1)[1].strip()
-    if token:
-        return token.strip()
+    if session_cookie:
+        return session_cookie.strip()
     return None
 
 
 def require_officer(
     authorization: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
+    session_cookie: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> dict:
-    tok = _extract_token(authorization, token)
+    tok = _extract_token(authorization, session_cookie)
     if not tok:
         raise HTTPException(status_code=401, detail="Officer sign-in required")
     with get_conn() as conn:
@@ -154,7 +174,9 @@ def require_officer(
 
 
 @app.post("/api/auth/login", response_model=AuthResponse)
-def login_officer(payload: OfficerLoginRequest) -> AuthResponse:
+def login_officer(
+    payload: OfficerLoginRequest, request: Request, response: Response
+) -> AuthResponse:
     officer_id = payload.officer_id.strip().upper()
     with get_conn() as conn:
         row = conn.execute(
@@ -165,11 +187,14 @@ def login_officer(payload: OfficerLoginRequest) -> AuthResponse:
             raise HTTPException(status_code=401, detail="Invalid Officer ID or password")
         token = create_session(conn, row["id"])
         officer = OfficerOut(**row_to_officer(row))
+    _set_session_cookie(response, request, token)
     return AuthResponse(token=token, officer=officer)
 
 
 @app.post("/api/auth/register", response_model=AuthResponse)
-def register_officer(payload: OfficerRegisterRequest) -> AuthResponse:
+def register_officer(
+    payload: OfficerRegisterRequest, request: Request, response: Response
+) -> AuthResponse:
     officer_id = payload.officer_id.strip().upper()
     now = utc_now()
     with get_conn() as conn:
@@ -196,6 +221,7 @@ def register_officer(payload: OfficerRegisterRequest) -> AuthResponse:
         row = conn.execute("SELECT * FROM officers WHERE id = ?", (officer_pk,)).fetchone()
         token = create_session(conn, officer_pk)
         officer = OfficerOut(**row_to_officer(row))
+    _set_session_cookie(response, request, token)
     return AuthResponse(token=token, officer=officer)
 
 
@@ -206,13 +232,15 @@ def get_current_officer_profile(officer: dict = Depends(require_officer)) -> Off
 
 @app.post("/api/auth/logout")
 def logout_officer(
+    response: Response,
     authorization: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
+    session_cookie: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> dict:
-    tok = _extract_token(authorization, token)
+    tok = _extract_token(authorization, session_cookie)
     if tok:
         with get_conn() as conn:
             conn.execute("DELETE FROM officer_sessions WHERE token = ?", (tok,))
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     return {"status": "logged_out"}
 
 

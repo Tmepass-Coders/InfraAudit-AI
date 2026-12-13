@@ -201,6 +201,7 @@ export async function apiFetch<T>(
   }
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
+    credentials: "include",
     headers,
   });
   if (res.status === 401) {
@@ -262,9 +263,7 @@ export async function logoutOfficer(): Promise<void> {
 }
 
 export function documentFileUrl(projectId: number, docId: number): string {
-  const tok = getAuthToken();
-  const qs = tok ? `?token=${encodeURIComponent(tok)}` : "";
-  return `${API_BASE}/api/projects/${projectId}/documents/${docId}/file${qs}`;
+  return `${API_BASE}/api/projects/${projectId}/documents/${docId}/file`;
 }
 
 export function pagePreviewUrl(projectId: number, ev: EvidenceItem): string {
@@ -277,8 +276,6 @@ export function pagePreviewUrl(projectId: number, ev: EvidenceItem): string {
   } else if (ev.snippet) {
     params.set("q", ev.snippet.slice(0, 80));
   }
-  const tok = getAuthToken();
-  if (tok) params.set("token", tok);
   const qs = params.toString();
   return `${API_BASE}/api/projects/${projectId}/documents/${ev.document_id}/pages/${ev.page_number}/preview${qs ? `?${qs}` : ""}`;
 }
@@ -288,7 +285,38 @@ export function exportReportUrl(
   format: "pdf" | "json" = "pdf"
 ): string {
   const params = new URLSearchParams({ format });
-  const tok = getAuthToken();
-  if (tok) params.set("token", tok);
   return `${API_BASE}/api/projects/${projectId}/export?${params.toString()}`;
+}
+
+export async function fetchAuthenticatedBlobUrl(url: string): Promise<string> {
+  const token = getAuthToken();
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const res = await fetch(url, { credentials: "include", headers });
+  if (!res.ok) {
+    throw new Error(`Failed to load authenticated resource (${res.status})`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function openAuthenticatedFile(
+  url: string,
+  downloadFilename?: string
+): Promise<void> {
+  const blobUrl = await fetchAuthenticatedBlobUrl(url);
+  if (downloadFilename) {
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = downloadFilename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 30_000);
+  } else {
+    window.open(blobUrl, "_blank", "noopener,noreferrer");
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+  }
 }

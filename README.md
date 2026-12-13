@@ -9,6 +9,18 @@ AI-assisted engineering review assistant for **NHAI Detailed Project Report (DPR
 
 ---
 
+## Live Portal Screenshots (Synthetic NH-48 Demo)
+
+| NHAI Officer Sign-In (`/login`) | Project Overview Dashboard |
+|---|---|
+| ![NHAI Officer Sign-In](docs/images/01-officer-login.png) | ![Project Dashboard](docs/images/02-dashboard.png) |
+
+**Validation & Traceable PDF Evidence Workbench (`CORE-001` Side-by-Side Previews):**
+
+![Validation Findings and Side-by-Side Highlighted PDF Previews](docs/images/03-findings-evidence.png)
+
+---
+
 ## Repository Structure
 
 ```text
@@ -32,7 +44,7 @@ InfraAudit-AI/
 │   │       ├── exporter.py          # ReportLab PDF audit report generator (with officer attribution)
 │   │       └── synthetic_demo.py    # On-demand synthetic NH-48 DPR/Schedule/GAD/BOQ generator
 │   ├── tests/
-│   │   └── test_pipeline.py         # Pytest suite (6 tests: normalizers, auth, E2E, rules, Schedule C)
+│   │   └── test_pipeline.py         # Pytest suite (11 tests: normalizers, auth/cookie security, E2E, rules, multipage, raster OCR, Schedule C)
 │   ├── requirements.txt             # Production dependencies (Vercel + local)
 │   └── requirements-dev.txt         # Local dev/test dependencies (includes pytest)
 ├── frontend/
@@ -41,7 +53,7 @@ InfraAudit-AI/
 │   │   ├── app/page.tsx             # Protected DPR Workbench (Dashboard, Upload, Extraction & BOQ, Evidence, Export)
 │   │   ├── app/icon.svg             # App favicon
 │   │   ├── components/PortalChrome.tsx # Shared Gov header, highway signboards, and gantry footer
-│   │   └── lib/api.ts               # Typed FastAPI client (auth headers + same-origin Vercel support)
+│   │   └── lib/api.ts               # Typed FastAPI client (Bearer + HttpOnly cookie auth; zero URL token leaks)
 │   └── package.json
 ├── rules/
 │   └── validation_rules.json        # Versioned deterministic rule definitions
@@ -53,6 +65,7 @@ InfraAudit-AI/
 │   ├── setup.sh                     # Reproducible local setup script
 │   └── run_dev.sh                   # Starts FastAPI (:8000) and Next.js (:3000)
 ├── docs/
+│   ├── images/                      # Live UI screenshots (captured on synthetic NH-48 demo)
 │   ├── CONCEPT_NOTE.md              # Deliverable 1: Hackathon concept note
 │   ├── TECHNICAL_DOCS.md            # Deliverable 4: Architecture, rules, benchmark & limitations
 │   └── SUBMISSION_CHECKLIST.md      # Pre-submission checklist for all 5 deliverables
@@ -126,10 +139,11 @@ cd frontend && npm run build
 ```
 
 ### Verified Local & Production Results
-- **Pytest (`backend/tests/test_pipeline.py`):** `6 passed` (`test_normalizers`, `test_officer_auth_flow`, `test_end_to_end_pipeline`, `test_demo_loader`, `test_chainage_and_type_mismatch_rules`, `test_non_structure_facility_tables_ignored`)
-- **Synthetic Benchmark (`scripts/evaluate_prototype.py`):** `44.86 ms` end-to-end processing, `6/6` ground-truth fact matches (`fact_recall: 1.0`), `discrepancy_precision: 1.0`, `discrepancy_recall: 1.0` across `6` findings
+- **Pytest (`backend/tests/test_pipeline.py`):** `11 passed` (`test_normalizers`, `test_officer_auth_flow`, `test_end_to_end_pipeline`, `test_demo_loader`, `test_chainage_and_type_mismatch_rules`, `test_non_structure_facility_tables_ignored`, `test_odd_chainage_and_unit_edge_cases`, `test_multipage_table_extraction`, `test_raster_pdf_emits_explicit_ocr_warning`, `test_auth_cookie_bearer_and_rejects_query_token`, `test_revision_mismatch_flag`)
+- **Synthetic Benchmark (`scripts/evaluate_prototype.py`):** `40.77 ms` end-to-end processing, `6/6` ground-truth fact matches (`fact_recall: 1.0`), `discrepancy_precision: 1.0`, `discrepancy_recall: 1.0` across `6` findings
+- **Local Official NHAI Sample Package Run (`NH-753B`, gitignored local artifacts only):** Processed `Draft DPR (Main Report)-R1.pdf` (`77` pp., `160` facts), `Schedule B` (`61` pp., `391` facts), `Schedule C` (`24` pp., `2` facts), and `Cost Estimate - Road works (R4).xlsx` (`74` sheets, `2,502` BOQ rows) in **`23.58 s`** total, generating `1,019` triageable findings (`32` Critical, `392` Major, `42` Minor, `553` Advisory; PDF report saved locally under gitignored `data/exports/`)
 - **Frontend Production Build (`frontend/`):** `next build` (`Next.js 15.5.29`) compiled and type-checked cleanly
-- **Live Vercel Production (`https://infraaudit-ai.vercel.app`):** Verified officer login, synthetic demo processing, all 3 `CORE-001` highlighted PNG page previews (`200 OK`, `image/png`), officer review attribution, ReportLab PDF export, and 0 runtime error logs
+- **Live Vercel Production (`https://infraaudit-ai.vercel.app`):** Verified in fresh incognito headless Chrome + API E2E checks: officer login (`NHAI-OFF-001` setting `HttpOnly` cookie), `?token=` URL rejection (`401`), synthetic demo processing, all 3 `CORE-001` highlighted PNG page previews (`image/png` via authenticated blob fetch with `0` tokens in URLs), officer review attribution, ReportLab PDF export, and `0` runtime error logs (`vercel logs`)
 
 ### 3. Run the Application Locally
 ```bash

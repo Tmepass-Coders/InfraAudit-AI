@@ -3,10 +3,10 @@
 ## 1. System Architecture
 ```text
 Next.js 15 UI (Vercel Frontend Service / localhost:3000)
-   │  REST (/api/*) + Bearer / ?token= Auth + Highlighted PNG Page Previews
+   │  REST (/api/*) + Bearer / HttpOnly Cookie Auth + Authenticated Blob Previews
    ▼
 FastAPI Backend (Vercel Python Service / localhost:8000)
-   ├── Auth: Salted PBKDF2-SHA256 officer accounts + session tokens (officers, officer_sessions)
+   ├── Auth: Salted PBKDF2-SHA256 officer accounts + HttpOnly cookie / Bearer sessions (rejects ?token= URL leaks)
    ├── Parsers: PyMuPDF (text + bbox), pdfplumber (tables), openpyxl (BOQ), Drawing/OCR hook
    ├── Normalizer: Chainage (12+450 / Km 12.450), Length (mm/cm/m/km, NxL), Structure IDs/Types
    ├── Extractor: Deterministic table/line extraction + facility-table filter + optional Ollama fallback
@@ -32,21 +32,26 @@ FastAPI Backend (Vercel Python Service / localhost:8000)
 
 ## 3. Performance, Benchmark & Sample Observations
 Evaluated via `scripts/evaluate_prototype.py` against `fixtures/synthetic/ground_truth.json` (`synthetic_nh48_v1`: 4 documents — DPR Report PDF, Technical Schedule PDF, GAD Drawing PDF, and Excel BOQ):
-- **End-to-end parse + extract + validate time:** `44.86 ms` (deterministic path, Ollama disabled)
+- **End-to-end parse + extract + validate time (synthetic):** `40.77 ms` (deterministic path, Ollama disabled)
 - **Expected ground-truth structure facts:** `6` | **Exact matches:** `6` (**Fact Recall = `1.0`**)
 - **Expected discrepancy rule classes:** `6` (`CORE-001`, `CORE-003`, `CORE-004`, `NEXT-001`, `NEXT-002`, `NEXT-003`)
 - **Detected discrepancy rule classes:** `6` (**Precision = `1.0`**, **Recall = `1.0`**)
-- **Automated Pytest suite (`backend/tests/test_pipeline.py`):** **6 passed** (`test_normalizers`, `test_officer_auth_flow`, `test_end_to_end_pipeline`, `test_demo_loader`, `test_chainage_and_type_mismatch_rules`, `test_non_structure_facility_tables_ignored`).
-- **Real Schedule C Inspection (`Schedule C (NH-753B).pdf`, 24 pages):** Non-structure facility/road-marking/signage/tree-plantation table filters reduced noisy structure false positives from `16` (`15` `CORE-005` advisories) down to `2` valid `Design Chainage` entries (`141+800`, `144+900` on page 17).
-- **Live Vercel Production Deployment (`https://infraaudit-ai.vercel.app`):** Verified concurrent `GET /api/health`, `GET /api/rules`, `GET /login`, Officer Sign-In, `POST /api/demo/load`, all 3 `CORE-001` highlighted PNG page previews (`200 OK`, `image/png`), officer review attribution, ReportLab PDF export, and 0 error logs via `vercel logs`.
+- **Automated Pytest suite (`backend/tests/test_pipeline.py`):** **11 passed** (normalizers & odd chainages, officer auth + `HttpOnly` cookie & `?token=` URL rejection, E2E pipeline, demo loader, chainage/type/revision mismatch rules, multipage tables, raster/scanned PDF explicit `CORE-005` warning, and Schedule C facility filtering).
+- **Local Official NHAI Sample Package Run (`NH-753B`, 4 core matched files — outputs kept local & gitignored):**
+  - `Draft DPR (Main Report)-R1.pdf` (`77` pages): `160` facts (`5.73 s`)
+  - `Schedule B (NH-753B).pdf` (`61` pages): `391` facts (`8.77 s`)
+  - `Schedule C (NH-753B).pdf` (`24` pages): `2` facts (`3.10 s`) — non-structure road-marking/signage/plantation filter reduced false positives from `16` to `2` valid `Design Chainage` records on p.17
+  - `Cost Estimate - Road works (R4).xlsx` (`74` sheets): `2,502` BOQ rows (`5.97 s`)
+  - **Combined package (`23.58 s` total):** `553` structure facts, `2,502` BOQ items, `1,019` findings (`32` Critical, `392` Major, `42` Minor, `553` Advisory; rule counts: `CORE-001`: `6`, `CORE-003`: `388`, `CORE-004`: `41`, `CORE-005`: `553`, `NEXT-001`: `4`, `NEXT-002`: `26`, `NEXT-003`: `1`).
+- **Live Vercel Production Deployment (`https://infraaudit-ai.vercel.app`):** Verified in fresh incognito headless Chrome + API checks: `HttpOnly` cookie login, `?token=` URL query rejection (`401`), `POST /api/demo/load`, all 3 `CORE-001` highlighted PNG previews (`0` tokens in `img` src URLs), officer review attribution, ReportLab PDF export, and `0` error logs via `vercel logs`.
 
-> Note: Benchmark precision/recall numbers above reflect the **synthetic** NH-48 fixture set only. Full cross-document accuracy on multi-volume official NHAI DPR samples depends on testing matched DPR + Schedule B + GAD + BOQ packages together.
+> Note: Benchmark precision/recall (`1.0`) reflects the **synthetic** NH-48 fixture ground truth. On real multi-volume `NH-753B` documents, heterogeneous Schedule B appendix tables and narrative DPR tables currently produce high `CORE-003` (`388`) and `CORE-005` (`553`) triage volume, highlighting the need for per-schedule schema calibration alongside manual verification before citing real precision/recall.
 
 ## 4. Honest Limitations
-1. **Multi-Document Real NHAI Benchmark Pending:** Only `Schedule C (NH-753B).pdf` was tested locally; full cross-document evaluation across matched `DPR Report + Schedule B + GAD + BOQ` files requires uploading the complete sample package from the Hackathon Drive folder.
-2. **Scanned Pages & Handwritten/Raster CAD Drawings:** Local environment and Vercel serverless runtime do not run `tesseract` or `ollama`; raster-only PDFs without embedded text require installing Tesseract/PaddleOCR and/or a local vision model.
+1. **Unverified Real-World Precision/Recall Labels:** The 4-file `NH-753B` run confirms end-to-end throughput (`23.58 s` across `162` PDF pages + `74` Excel sheets) and cross-document/BOQ execution, while formal ground-truth precision/recall on `NH-753B` (plus vector-heavy `355 MB` Plan & Profile / `280 MB` Road Furniture drawings) requires engineer-labeled ground truth.
+2. **Scanned Pages & Handwritten/Raster CAD Drawings:** Local environment and Vercel serverless runtime do not run `tesseract` or `ollama`; when raster-only PDFs are uploaded without OCR, InfraAudit-AI flags them explicitly in both the document queue (`Raster / OCR needed`) and as a `CORE-005` `Major` extraction warning rather than silently skipping them.
 3. **IRC/MoRTH Clause Rules:** `ADV-IRC-001` is intentionally disabled until exact NHAI/IRC edition, clause numbers, and highway-class applicability conditions are curated and verified by a domain engineer.
-4. **Vercel Request Body & Runtime Limits:** Vercel Functions cap request/response payloads at `4.5 MB` (large multi-hundred-MB DPR PDFs should be split by chapter/schedule or run via the local `./scripts/run_dev.sh` workbench).
+4. **Vercel Request Body & Runtime Limits:** Vercel Functions cap request/response payloads at `4.5 MB` (guarded client-side with an actionable prompt directing users to the local `./scripts/run_dev.sh` runner for large volumes such as `Draft DPR` (`5.59 MB`) or `Plan & Profile` (`355.75 MB`)).
 
 ## 5. Future Development
 - Benchmark and tune header/prose extractors across full official NHAI DPR + Schedule B + GAD + BOQ packages.

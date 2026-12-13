@@ -23,9 +23,10 @@ data/exports/
 # Restricted NHAI sample documents & real outputs (keep out of repo!)
 data/nhai_samples/
 samples/
+References/
+NHAI Sources/
 *.pdf
 !fixtures/synthetic/*.pdf
-!References/*.pdf
 
 # Model weights & caches
 models/

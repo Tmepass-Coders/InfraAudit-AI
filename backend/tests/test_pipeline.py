@@ -314,3 +314,169 @@ def test_non_structure_facility_tables_ignored():
     parsed = ParsedPDF(filename="schedule_c.pdf", page_count=1, pages=[page], parse_method="pymupdf+pdfplumber")
     facts = extract_facts_from_pdf(parsed)
     assert facts == []
+
+
+def test_odd_chainage_and_unit_edge_cases():
+    from app.services.normalizer import (
+        normalize_chainage,
+        normalize_length_to_meters,
+        normalize_structure_type,
+    )
+
+    assert normalize_chainage("0+050") == (50.0, "0+050")
+    assert normalize_chainage("km 141.800") == (141800.0, "141+800")
+    assert normalize_chainage("Ch: 14 + 025") == (14025.0, "14+025")
+    assert normalize_chainage("near village") == (None, None)
+
+    assert normalize_length_to_meters("850 cm") == 8.5
+    assert normalize_length_to_meters("12500 mm") == 12.5
+    assert normalize_length_to_meters("3 x 12.0 mtrs") == 36.0
+    assert normalize_length_to_meters("N/A") is None
+
+    assert normalize_structure_type("Light Vehicular Underpass") == "lvup"
+    assert normalize_structure_type("LVUP") == "lvup"
+    assert normalize_structure_type("Bus Shelter", strict=True) is None
+
+
+def test_multipage_table_extraction():
+    from app.parsers.pdf_parser import ParsedPDF, ParsedPDFPage, ParsedTable
+    from app.services.extractor import extract_facts_from_pdf
+
+    headers = ["Structure ID", "Structure Type", "Chainage", "Span", "Carriageway Width"]
+    p1 = ParsedPDFPage(
+        page_number=1,
+        width=595.0,
+        height=842.0,
+        text="Appendix Structures",
+        tables=[
+            ParsedTable(
+                page_number=1,
+                table_index=1,
+                headers=headers,
+                rows=[["MNB-01", "Minor Bridge", "12+400", "20 m", "11.0 m"]],
+            )
+        ],
+    )
+    p2 = ParsedPDFPage(
+        page_number=2,
+        width=595.0,
+        height=842.0,
+        text="Appendix Structures (contd.)",
+        tables=[
+            ParsedTable(
+                page_number=2,
+                table_index=1,
+                headers=headers,
+                rows=[["VUP-02", "VUP", "18+650", "30 m", "12.0 m"]],
+            )
+        ],
+    )
+    parsed = ParsedPDF(
+        filename="multipage_schedule.pdf",
+        page_count=2,
+        pages=[p1, p2],
+        parse_method="pymupdf+pdfplumber",
+    )
+    facts = extract_facts_from_pdf(parsed)
+    assert [(f.structure_id, f.page_number, f.chainage_m) for f in facts] == [
+        ("MNB-01", 1, 12400.0),
+        ("VUP-02", 2, 18650.0),
+    ]
+
+
+def test_raster_pdf_emits_explicit_ocr_warning(isolated_env):
+    import pymupdf
+
+    client, tmp_dir = isolated_env
+    raster_pdf = tmp_dir / "scanned_gad.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 100), False)
+    pix.clear_with(245)
+    page.insert_image(pymupdf.Rect(40, 40, 240, 140), pixmap=pix)
+    doc.save(raster_pdf)
+    doc.close()
+
+    headers = _login_demo(client)
+    proj_id = client.post(
+        "/api/projects", json={"name": "Raster GAD Check", "highway_code": "NH-48"}
+    , headers=headers).json()["id"]
+    with raster_pdf.open("rb") as fh:
+        up = client.post(
+            f"/api/projects/{proj_id}/documents",
+            data={"doc_type": "gad_drawing", "revision": "R1"},
+            files={"file": ("scanned_gad.pdf", fh, "application/pdf")},
+            headers=headers,
+        )
+    assert up.status_code == 200
+
+    proc = client.post(f"/api/projects/{proj_id}/process", headers=headers)
+    assert proc.status_code == 200
+
+    docs = client.get(f"/api/projects/{proj_id}/documents", headers=headers).json()
+    assert "ocr_candidates=1" in (docs[0]["parse_method"] or "")
+
+    findings = client.get(f"/api/projects/{proj_id}/findings", headers=headers).json()
+    assert any(
+        f["rule_id"] == "CORE-005" and "Scanned / raster PDF pages" in f["title"]
+        for f in findings
+    )
+
+
+def test_auth_cookie_bearer_and_rejects_query_token(isolated_env):
+    client, _ = isolated_env
+
+    # Unauthenticated fails
+    assert client.get("/api/projects").status_code == 401
+
+    login_resp = client.post(
+        "/api/auth/login",
+        json={"officer_id": "NHAI-OFF-001", "password": "nhai-demo-2026"},
+    )
+    assert login_resp.status_code == 200
+    token = login_resp.json()["token"]
+    assert login_resp.cookies.get("infraaudit_session") == token
+
+    # Cookie auth works without Authorization header
+    demo = client.post("/api/demo/load")
+    assert demo.status_code == 200
+    pid = demo.json()["project_id"]
+
+    pdf_resp = client.get(f"/api/projects/{pid}/export?format=pdf")
+    assert pdf_resp.status_code == 200 and pdf_resp.content[:4] == b"%PDF"
+
+    # Logout clears session cookie & invalidates session
+    out_resp = client.post("/api/auth/logout")
+    assert out_resp.status_code == 200
+
+    # Passing token via ?token= query parameter must NOT authenticate
+    client.cookies.clear()
+    q_resp = client.get(f"/api/projects?token={token}")
+    assert q_resp.status_code == 401
+
+    # Even with a fresh token, query parameter ?token= is rejected
+    fresh_token = client.post(
+        "/api/auth/login",
+        json={"officer_id": "NHAI-OFF-001", "password": "nhai-demo-2026"},
+    ).json()["token"]
+    client.cookies.clear()
+    assert client.get(f"/api/projects?token={fresh_token}").status_code == 401
+    assert (
+        client.get(
+            "/api/projects", headers={"Authorization": f"Bearer {fresh_token}"}
+        ).status_code
+        == 200
+    )
+
+
+def test_revision_mismatch_flag():
+    from app.services.validator import run_validation
+
+    docs = [
+        {"id": 1, "filename": "dpr.pdf", "doc_type": "dpr_report", "revision": "R1"},
+        {"id": 2, "filename": "gad.pdf", "doc_type": "gad_drawing", "revision": "R2"},
+    ]
+    findings = run_validation([], [], docs)
+    next3 = [f for f in findings if f.rule_id == "NEXT-003"]
+    assert len(next3) == 1
+    assert "R1" in next3[0].summary and "R2" in next3[0].summary

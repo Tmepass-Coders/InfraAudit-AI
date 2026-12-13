@@ -491,4 +491,40 @@ def run_validation(
                 )
             )
 
+    # 3b. Warn explicitly if scanned/raster PDF pages had no selectable text and OCR was unavailable
+    for d in documents:
+        pm = d.get("parse_method") or ""
+        if "ocr_candidates=" in pm:
+            findings.append(
+                FindingDraft(
+                    rule_id="CORE-005",
+                    category="Extraction Quality",
+                    severity="Major",
+                    title=f"Scanned / raster PDF pages skipped (OCR unavailable) — {d['filename']}",
+                    summary=(
+                        f"Document '{d['filename']}' ({d['doc_type']}) contains scanned/image-only pages "
+                        f"({pm}) with insufficient embedded vector text for automated parsing in the current runtime."
+                    ),
+                    structure_key=None,
+                    chainage_display=None,
+                    suggested_action=(
+                        "Run locally via ./scripts/run_dev.sh with Tesseract or PaddleOCR enabled, "
+                        "or upload a searchable vector PDF exported from CAD/word-processor."
+                    ),
+                    clause_ref=None,
+                    evidence=[
+                        {
+                            "document_id": d["id"],
+                            "document_name": d["filename"],
+                            "doc_type": d["doc_type"],
+                            "page_number": 1,
+                            "revision": d.get("revision"),
+                            "raw_value": pm,
+                            "normalized_value": "OCR required",
+                            "snippet": f"Scanned/raster PDF pages detected ({pm}); zero embedded text on flagged pages.",
+                        }
+                    ],
+                )
+            )
+
     return findings
