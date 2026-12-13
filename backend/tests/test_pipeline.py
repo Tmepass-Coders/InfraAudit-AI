@@ -480,3 +480,47 @@ def test_revision_mismatch_flag():
     next3 = [f for f in findings if f.rule_id == "NEXT-003"]
     assert len(next3) == 1
     assert "R1" in next3[0].summary and "R2" in next3[0].summary
+
+
+def test_pdf_parser_falls_back_when_pdfplumber_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import pymupdf
+    from app.parsers import pdf_parser
+
+    pdf_path = tmp_path / "cad_export.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Minor Bridge MNB-05 at Chainage 14+200 Width 12.0 m")
+    doc.save(pdf_path)
+    doc.close()
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("Invalid dictionary construct")
+
+    monkeypatch.setattr(pdf_parser.pdfplumber, "open", _boom)
+    parsed = pdf_parser.parse_pdf(pdf_path)
+    assert parsed.page_count == 1
+    assert parsed.parse_method == "pymupdf"
+    assert "MNB-05" in parsed.pages[0].text
+
+
+def test_boq_parser_skips_column_index_subheader_and_dimension_totals(tmp_path: Path):
+    import openpyxl
+    from app.parsers.boq_parser import parse_boq_excel
+
+    xlsx_path = tmp_path / "nhai_boq.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "ABS Retaining"
+    ws.append(["Sr. No.", "Quantity", "Unit", "Description of Items", "Rate", "Amount"])
+    ws.append([1, 2, 3, 4, 5, 7])
+    ws.append([1, 10, "Cum", "PCC M15 Foundation", 5000, 50000])
+    ws.append([None, None, None, "Total Barrel Length", None, 12.5])
+    ws.append([None, None, None, "Total Amount", None, 50000])
+    wb.save(xlsx_path)
+
+    rows, sheets = parse_boq_excel(xlsx_path)
+    assert sheets == 1
+    descs = [r.description for r in rows]
+    assert "4" not in descs
+    total_descs = [r.description for r in rows if r.is_total_row]
+    assert total_descs == ["Total Amount"]

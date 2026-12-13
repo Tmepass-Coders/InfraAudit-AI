@@ -44,7 +44,7 @@ InfraAudit-AI/
 │   │       ├── exporter.py          # ReportLab PDF audit report generator (with officer attribution)
 │   │       └── synthetic_demo.py    # On-demand synthetic NH-48 DPR/Schedule/GAD/BOQ generator
 │   ├── tests/
-│   │   └── test_pipeline.py         # Pytest suite (11 tests: normalizers, auth/cookie security, E2E, rules, multipage, raster OCR, Schedule C)
+│   │   └── test_pipeline.py         # Pytest suite (13 tests: normalizers, auth/cookie, E2E, rules, CAD fallback, BOQ, Schedule C)
 │   ├── requirements.txt             # Production dependencies (Vercel + local)
 │   └── requirements-dev.txt         # Local dev/test dependencies (includes pytest)
 ├── frontend/
@@ -139,9 +139,9 @@ cd frontend && npm run build
 ```
 
 ### Verified Local & Production Results
-- **Pytest (`backend/tests/test_pipeline.py`):** `11 passed` (`test_normalizers`, `test_officer_auth_flow`, `test_end_to_end_pipeline`, `test_demo_loader`, `test_chainage_and_type_mismatch_rules`, `test_non_structure_facility_tables_ignored`, `test_odd_chainage_and_unit_edge_cases`, `test_multipage_table_extraction`, `test_raster_pdf_emits_explicit_ocr_warning`, `test_auth_cookie_bearer_and_rejects_query_token`, `test_revision_mismatch_flag`)
-- **Synthetic Benchmark (`scripts/evaluate_prototype.py`):** `40.77 ms` end-to-end processing, `6/6` ground-truth fact matches (`fact_recall: 1.0`), `discrepancy_precision: 1.0`, `discrepancy_recall: 1.0` across `6` findings
-- **Local Official NHAI Sample Package Run (`NH-753B`, gitignored local artifacts only):** Processed `Draft DPR (Main Report)-R1.pdf` (`77` pp., `160` facts), `Schedule B` (`61` pp., `391` facts), `Schedule C` (`24` pp., `2` facts), and `Cost Estimate - Road works (R4).xlsx` (`74` sheets, `2,502` BOQ rows) in **`23.58 s`** total, generating `1,019` triageable findings (`32` Critical, `392` Major, `42` Minor, `553` Advisory; PDF report saved locally under gitignored `data/exports/`)
+- **Pytest (`backend/tests/test_pipeline.py`):** `13 passed` (`test_normalizers`, `test_officer_auth_flow`, `test_end_to_end_pipeline`, `test_demo_loader`, `test_chainage_and_type_mismatch_rules`, `test_non_structure_facility_tables_ignored`, `test_odd_chainage_and_unit_edge_cases`, `test_multipage_table_extraction`, `test_raster_pdf_emits_explicit_ocr_warning`, `test_auth_cookie_bearer_and_rejects_query_token`, `test_revision_mismatch_flag`, `test_pdf_parser_falls_back_when_pdfplumber_fails`, `test_boq_parser_skips_column_index_subheader_and_dimension_totals`)
+- **Synthetic Benchmark (`scripts/evaluate_prototype.py`):** `40.9 ms` end-to-end processing, `6/6` ground-truth fact matches (`fact_recall: 1.0`), `discrepancy_precision: 1.0`, `discrepancy_recall: 1.0` across `6` findings
+- **Local Official NHAI Sample Package Run (`NH-753B`, gitignored local artifacts only):** Processed `Draft DPR (Main Report)-R1.pdf` (`77` pp., `160` facts), `Schedule B` (`61` pp., `391` facts), `Schedule C` (`24` pp., `2` facts), and `Cost Estimate - Road works (R4).xlsx` (`74` sheets, `2,447` BOQ rows) in **`22.86 s`**, generating `1,007` findings (`24` Critical, `388` Major, `42` Minor, `553` Advisory; PDF report saved locally under gitignored `data/exports/`). CAD-exported `NH 753B TCS -02-09-2026.pdf` (`20` pp.) also parses safely via `pymupdf` fallback without `PdfminerException` crash.
 - **Frontend Production Build (`frontend/`):** `next build` (`Next.js 15.5.29`) compiled and type-checked cleanly
 - **Live Vercel Production (`https://infraaudit-ai.vercel.app`):** Verified in fresh incognito headless Chrome + API E2E checks: officer login (`NHAI-OFF-001` setting `HttpOnly` cookie), `?token=` URL rejection (`401`), synthetic demo processing, all 3 `CORE-001` highlighted PNG page previews (`image/png` via authenticated blob fetch with `0` tokens in URLs), officer review attribution, ReportLab PDF export, and `0` runtime error logs (`vercel logs`)
 

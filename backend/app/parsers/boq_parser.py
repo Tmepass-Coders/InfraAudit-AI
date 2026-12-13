@@ -54,6 +54,24 @@ def _match_column(header: str) -> Optional[str]:
     return None
 
 
+def _is_col_index_subheader(row_vals: list[Any]) -> bool:
+    """Skip NHAI abstract column-numbering subheaders like [1, 2, 3, 4, 5, 6, 7]."""
+    nums: list[int] = []
+    for v in row_vals:
+        if v is None:
+            continue
+        f = _to_float(v)
+        if f is None or not float(f).is_integer() or int(f) < 1 or int(f) > 25:
+            return False
+        nums.append(int(f))
+    if len(nums) < 4:
+        return False
+    return nums == sorted(nums) and len(set(nums)) == len(nums) and nums[0] == 1
+
+
+_DIMENSION_TOTAL_KW = ("length", "area", "width", "span", "chainage", "thickness", "height", "dia", "diameter")
+
+
 def parse_boq_excel(path: Path) -> tuple[list[ParsedBOQRow], int]:
     """Parse an Excel BOQ workbook using openpyxl (data_only=True + formula fallback)."""
     wb_values = openpyxl.load_workbook(path, data_only=True)
@@ -62,6 +80,8 @@ def parse_boq_excel(path: Path) -> tuple[list[ParsedBOQRow], int]:
 
     try:
         for sheet_name in wb_values.sheetnames:
+            if sheet_name.strip().lower() in {"normative", "index", "contents", "toc"}:
+                continue
             ws_val = wb_values[sheet_name]
             ws_frm = wb_formulas[sheet_name]
 
@@ -86,6 +106,11 @@ def parse_boq_excel(path: Path) -> tuple[list[ParsedBOQRow], int]:
                 continue
 
             for r_idx in range(header_row_idx + 1, ws_val.max_row + 1):
+                if r_idx <= header_row_idx + 2:
+                    raw_check = [ws_val.cell(r_idx, c).value for c in col_map.values()]
+                    if _is_col_index_subheader(raw_check):
+                        continue
+
                 desc_col = col_map.get("description")
                 desc_val = ws_val.cell(r_idx, desc_col).value if desc_col else None
                 code_col = col_map.get("item_code")
@@ -106,10 +131,11 @@ def parse_boq_excel(path: Path) -> tuple[list[ParsedBOQRow], int]:
                 if not desc_str and amt_val is None and qty_val is None:
                     continue
 
+                desc_l = desc_str.lower()
                 is_total = any(
-                    kw in desc_str.lower()
+                    kw in desc_l
                     for kw in ["total", "sub-total", "subtotal", "grand total"]
-                )
+                ) and not any(dk in desc_l for dk in _DIMENSION_TOTAL_KW)
 
                 # If workbook wasn't saved with cached formula results, evaluate simple =A*B or =SUM(A:B)
                 if amt_val is None and isinstance(amt_formula, str) and amt_formula.startswith("="):

@@ -32,17 +32,18 @@ FastAPI Backend (Vercel Python Service / localhost:8000)
 
 ## 3. Performance, Benchmark & Sample Observations
 Evaluated via `scripts/evaluate_prototype.py` against `fixtures/synthetic/ground_truth.json` (`synthetic_nh48_v1`: 4 documents — DPR Report PDF, Technical Schedule PDF, GAD Drawing PDF, and Excel BOQ):
-- **End-to-end parse + extract + validate time (synthetic):** `40.77 ms` (deterministic path, Ollama disabled)
+- **End-to-end parse + extract + validate time (synthetic):** `40.9 ms` (deterministic path, Ollama disabled)
 - **Expected ground-truth structure facts:** `6` | **Exact matches:** `6` (**Fact Recall = `1.0`**)
 - **Expected discrepancy rule classes:** `6` (`CORE-001`, `CORE-003`, `CORE-004`, `NEXT-001`, `NEXT-002`, `NEXT-003`)
 - **Detected discrepancy rule classes:** `6` (**Precision = `1.0`**, **Recall = `1.0`**)
-- **Automated Pytest suite (`backend/tests/test_pipeline.py`):** **11 passed** (normalizers & odd chainages, officer auth + `HttpOnly` cookie & `?token=` URL rejection, E2E pipeline, demo loader, chainage/type/revision mismatch rules, multipage tables, raster/scanned PDF explicit `CORE-005` warning, and Schedule C facility filtering).
-- **Local Official NHAI Sample Package Run (`NH-753B`, 4 core matched files — outputs kept local & gitignored):**
-  - `Draft DPR (Main Report)-R1.pdf` (`77` pages): `160` facts (`5.73 s`)
-  - `Schedule B (NH-753B).pdf` (`61` pages): `391` facts (`8.77 s`)
-  - `Schedule C (NH-753B).pdf` (`24` pages): `2` facts (`3.10 s`) — non-structure road-marking/signage/plantation filter reduced false positives from `16` to `2` valid `Design Chainage` records on p.17
-  - `Cost Estimate - Road works (R4).xlsx` (`74` sheets): `2,502` BOQ rows (`5.97 s`)
-  - **Combined package (`23.58 s` total):** `553` structure facts, `2,502` BOQ items, `1,019` findings (`32` Critical, `392` Major, `42` Minor, `553` Advisory; rule counts: `CORE-001`: `6`, `CORE-003`: `388`, `CORE-004`: `41`, `CORE-005`: `553`, `NEXT-001`: `4`, `NEXT-002`: `26`, `NEXT-003`: `1`).
+- **Automated Pytest suite (`backend/tests/test_pipeline.py`):** **13 passed** (normalizers & odd chainages, officer auth + `HttpOnly` cookie & `?token=` URL rejection, E2E pipeline, demo loader, chainage/type/revision mismatch rules, multipage tables, raster/scanned PDF explicit `CORE-005` warning, Schedule C facility filtering, CAD `PyMuPDF` fallback when `pdfplumber` fails, and BOQ column-index subheader + dimension-total filtering).
+- **Local Official NHAI Sample Package Run (`NH-753B` — outputs kept local & gitignored):**
+  - `Draft DPR (Main Report)-R1.pdf` (`77` pages): `160` facts
+  - `Schedule B (NH-753B).pdf` (`61` pages): `391` facts
+  - `Schedule C (NH-753B).pdf` (`24` pages): `2` facts — non-structure road-marking/signage/plantation filter reduced false positives from `16` to `2` valid `Design Chainage` records on p.17
+  - `Cost Estimate - Road works (R4).xlsx` (`74` sheets): `2,447` BOQ rows (`0` column-number `NEXT-001` false positives after skipping index subheaders and `Normative` sheet dimension totals)
+  - `NH 753B TCS -02-09-2026.pdf` (`20` pages, AutoCAD vector PDF): parsed cleanly in `29.77 s` via `PyMuPDF` fallback after `pdfplumber`/`pdfminer` raised `PdfminerException`
+  - **Combined 4-file core package (`22.86 s` total):** `553` structure facts, `2,447` BOQ items, `1,007` findings (`24` Critical, `388` Major, `42` Minor, `553` Advisory; rule counts: `CORE-001`: `6`, `CORE-003`: `388`, `CORE-004`: `41`, `CORE-005`: `553`, `NEXT-001`: `0`, `NEXT-002`: `18` mostly `RECAP (HAM)`/`RECAP (EPC)` summary sheets, `NEXT-003`: `1`).
 - **Live Vercel Production Deployment (`https://infraaudit-ai.vercel.app`):** Verified in fresh incognito headless Chrome + API checks: `HttpOnly` cookie login, `?token=` URL query rejection (`401`), `POST /api/demo/load`, all 3 `CORE-001` highlighted PNG previews (`0` tokens in `img` src URLs), officer review attribution, ReportLab PDF export, and `0` error logs via `vercel logs`.
 
 > Note: Benchmark precision/recall (`1.0`) reflects the **synthetic** NH-48 fixture ground truth. On real multi-volume `NH-753B` documents, heterogeneous Schedule B appendix tables and narrative DPR tables currently produce high `CORE-003` (`388`) and `CORE-005` (`553`) triage volume, highlighting the need for per-schedule schema calibration alongside manual verification before citing real precision/recall.
