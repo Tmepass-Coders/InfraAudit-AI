@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Any, Optional
 
 import openpyxl
@@ -19,6 +20,16 @@ class ParsedBOQRow:
     stated_amount: Optional[float]
     computed_amount: Optional[float]
     is_total_row: bool
+    cell_ref: str
+    source_snippet: str
+
+
+@dataclass
+class ParsedBOQSpan:
+    chainage: str
+    structure_type: str
+    span: str
+    unit: Optional[str]
     cell_ref: str
     source_snippet: str
 
@@ -72,11 +83,68 @@ def _is_col_index_subheader(row_vals: list[Any]) -> bool:
 _DIMENSION_TOTAL_KW = ("length", "area", "width", "span", "chainage", "thickness", "height", "dia", "diameter")
 
 
-def parse_boq_excel(path: Path) -> tuple[list[ParsedBOQRow], int]:
+def _read_proposed_spans(sheet: Any) -> list[ParsedBOQSpan]:
+    """Read inventory spans from explicit structure, chainage and proposed-span headers."""
+    for row_number, values in enumerate(sheet.iter_rows(max_row=min(sheet.max_row, 25), values_only=True), 1):
+        headers = [" ".join(str(value or "").lower().split()) for value in values]
+        chainage_index = next((i for i, h in enumerate(headers) if re.fullmatch(r"(?:design\s+)?chainage(?:\s*\((?:m|km)\))?", h)), None)
+        type_index = next((i for i, h in enumerate(headers) if h in {"structure", "structure type", "type of structure"}), None)
+        span_index = next(
+            (i for i, h in enumerate(headers) if "proposed" in h and re.search(r"\bspan\b", h)),
+            None,
+        )
+        if chainage_index is not None and type_index is not None and span_index is not None:
+            break
+    else:
+        return []
+
+    unit_match = re.search(r"\((mm|cm|m)\)", headers[span_index])
+    unit = unit_match[1] if unit_match else None
+    spans = []
+    for number, values in enumerate(sheet.iter_rows(min_row=row_number + 1, values_only=True), row_number + 1):
+        chainage = str(values[chainage_index] or "").strip()
+        if re.fullmatch(r"\d+(?:\.\d+)?", chainage):
+            header = headers[chainage_index]
+            if header.endswith("(km)"):
+                chainage = f"Km {float(chainage):.3f}"
+            elif header.endswith("(m)") or float(chainage) >= 1000:
+                chainage = f"Chainage {chainage} m"
+            else:
+                continue
+        structure_type = str(values[type_index] or "").strip()
+        span = str(values[span_index] or "").strip()
+        end_index = span_index
+        if (
+            span_index + 2 < len(values)
+            and str(values[span_index + 1]).strip().lower() in {"x", "×"}
+            and values[span_index + 2] is not None
+        ):
+            end_index = span_index + 2
+            span = f"{span} x {values[end_index]}"
+        if not chainage or not structure_type or not span:
+            continue
+        col = openpyxl.utils.get_column_letter(span_index + 1)
+        end_col = openpyxl.utils.get_column_letter(end_index + 1)
+        cell = f"{col}{number}" if end_index == span_index else f"{col}{number}:{end_col}{number}"
+        spans.append(ParsedBOQSpan(
+            chainage=chainage,
+            structure_type=structure_type,
+            span=span,
+            unit=unit,
+            cell_ref=f"{sheet.title}!{cell}",
+            source_snippet=f"Chainage: {chainage} | Structure: {structure_type} | Proposed span: {span}",
+        ))
+    return spans
+
+
+def parse_boq_workbook(
+    path: Path, *, include_structure_spans: bool = True
+) -> tuple[list[ParsedBOQRow], int, list[ParsedBOQSpan]]:
     """Parse an Excel BOQ workbook using openpyxl (data_only=True + formula fallback)."""
     wb_values = openpyxl.load_workbook(path, data_only=True)
     wb_formulas = openpyxl.load_workbook(path, data_only=False)
     items: list[ParsedBOQRow] = []
+    spans: list[ParsedBOQSpan] = []
 
     try:
         for sheet_name in wb_values.sheetnames:
@@ -84,6 +152,8 @@ def parse_boq_excel(path: Path) -> tuple[list[ParsedBOQRow], int]:
                 continue
             ws_val = wb_values[sheet_name]
             ws_frm = wb_formulas[sheet_name]
+            if include_structure_spans:
+                spans.extend(_read_proposed_spans(ws_val))
 
             header_row_idx: Optional[int] = None
             col_map: dict[str, int] = {}
@@ -172,7 +242,12 @@ def parse_boq_excel(path: Path) -> tuple[list[ParsedBOQRow], int]:
                     )
                 )
 
-        return items, len(wb_values.sheetnames)
+        return items, len(wb_values.sheetnames), spans
     finally:
         wb_values.close()
         wb_formulas.close()
+
+
+def parse_boq_excel(path: Path) -> tuple[list[ParsedBOQRow], int]:
+    items, sheet_count, _ = parse_boq_workbook(path, include_structure_spans=False)
+    return items, sheet_count

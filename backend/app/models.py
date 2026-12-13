@@ -80,6 +80,9 @@ class ExtractedFactOut(BaseModel):
     span_m: Optional[float] = None
     width_raw: Optional[str] = None
     width_m: Optional[float] = None
+    width_label: Optional[str] = None
+    cell_ref: Optional[str] = None
+    structure_count: Optional[int] = None
     revision: Optional[str] = None
     confidence: float = 1.0
     uncertain: bool = False

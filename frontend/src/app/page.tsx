@@ -1120,7 +1120,7 @@ export default function HomePage() {
                       <th className="py-2 pr-3">Document</th>
                       <th className="py-2 pr-3">ID / Type</th>
                       <th className="py-2 pr-3">Chainage</th>
-                      <th className="py-2 pr-3">Span</th>
+                      <th className="py-2 pr-3">Span / count</th>
                       <th className="py-2 pr-3">Width</th>
                       <th className="py-2 pr-3">Method</th>
                       <th className="py-2">Action</th>
@@ -1135,7 +1135,7 @@ export default function HomePage() {
                         <td className="py-2 pr-3">
                           <div className="font-medium">{f.document_name}</div>
                           <div className="text-xs text-slate-500">
-                            p.{f.page_number}
+                            {f.cell_ref || `p.${f.page_number}`}
                           </div>
                         </td>
                         <td className="py-2 pr-3">
@@ -1148,10 +1148,13 @@ export default function HomePage() {
                         </td>
                         <td className="py-2 pr-3">{f.chainage_raw || "-"}</td>
                         <td className="py-2 pr-3">
-                          {f.span_m !== null ? `${f.span_m} m` : "-"}
+                          {f.structure_count != null
+                            ? `${f.structure_count} reported`
+                            : f.span_m !== null ? `${f.span_m} m` : "-"}
                         </td>
                         <td className="py-2 pr-3">
                           {f.width_m !== null ? `${f.width_m} m` : "-"}
+                          {f.width_label && <div className="text-xs text-slate-500">{f.width_label}</div>}
                         </td>
                         <td className="py-2 pr-3 text-xs text-slate-600">
                           {f.extraction_method}
@@ -1162,7 +1165,7 @@ export default function HomePage() {
                           )}
                         </td>
                         <td className="py-2">
-                          <button
+                          {f.structure_count == null && <button
                             onClick={() => {
                               setEditingFact(f);
                               setEditStructureId(f.structure_id || "");
@@ -1174,7 +1177,7 @@ export default function HomePage() {
                             className="text-xs text-[#0F2942] underline"
                           >
                             Edit
-                          </button>
+                          </button>}
                         </td>
                       </tr>
                     ))}
@@ -1415,7 +1418,7 @@ export default function HomePage() {
                           >
                             <div className="flex items-center justify-between text-xs gap-1">
                               <span className="font-semibold text-slate-800">
-                                {ev.document_name} (p.{ev.page_number})
+                                {ev.document_name}{isPdf && ` (p.${ev.page_number})`}
                               </span>
                               <div className="flex items-center gap-1">
                                 {ev.revision && (

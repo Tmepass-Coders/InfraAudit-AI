@@ -50,11 +50,11 @@
     "rule_id": "CORE-001",
     "category": "Cross-Document Consistency",
     "severity": "Major",
-    "title": "Possible width discrepancy \u2014 Minor Bridge (MNB-01)",
-    "summary": "synthetic_dpr_report.pdf p.1 reports 7.5 m (7.5 m); synthetic_technical_schedule.pdf p.1 reports 7.0 m (7.0 m); synthetic_gad_drawing.pdf p.1 reports 7.5 m (7500 mm). Difference: 0.5 m.",
+    "title": "Possible carriageway width discrepancy \u2014 Minor Bridge (MNB-01)",
+    "summary": "synthetic_dpr_report.pdf p.1 reports 7.5 m (7.5 m); synthetic_technical_schedule.pdf p.1 reports 7.0 m (7.0 m); synthetic_gad_drawing.pdf p.1 reports 7.5 m (7500 mm). Maximum cross-document difference: 0.5 m.",
     "structure_key": "MNB-01",
     "chainage_display": "12+450",
-    "suggested_action": "Verify approved carriageway/deck width and reconcile DPR, schedule, and GAD drawing.",
+    "suggested_action": "Verify the approved carriageway width and reconcile the cited documents.",
     "clause_ref": null,
     "evidence": [
       {

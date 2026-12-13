@@ -98,6 +98,9 @@ def _init_postgres(db_url: str) -> None:
             span_m DOUBLE PRECISION,
             width_raw TEXT,
             width_m DOUBLE PRECISION,
+            width_label TEXT,
+            cell_ref TEXT,
+            structure_count INTEGER,
             revision TEXT,
             confidence DOUBLE PRECISION NOT NULL DEFAULT 1.0,
             uncertain INTEGER NOT NULL DEFAULT 0,
@@ -203,9 +206,17 @@ def _init_postgres(db_url: str) -> None:
 
     with psycopg.connect(db_url, row_factory=dict_row) as raw_conn:
         wrapped = _PgConnWrapper(raw_conn)
-        # Fast-path check on latest schema table before taking advisory lock
-        exists_row = wrapped.execute("SELECT to_regclass('public.finding_review_history') AS tbl").fetchone()
-        if exists_row and exists_row["tbl"] is not None:
+        # Check the current schema before taking the migration lock.
+        schema = wrapped.execute(
+            """
+            SELECT to_regclass('public.finding_review_history') AS history_table,
+                   COUNT(*) AS fact_columns
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'extracted_facts'
+                  AND column_name IN ('width_label', 'cell_ref', 'structure_count')
+            """
+        ).fetchone()
+        if schema["history_table"] is not None and schema["fact_columns"] == 3:
             _PG_INITIALIZED = True
             return
 
@@ -213,6 +224,9 @@ def _init_postgres(db_url: str) -> None:
         try:
             for stmt in ddl_statements:
                 wrapped.execute(stmt)
+            wrapped.execute("ALTER TABLE extracted_facts ADD COLUMN IF NOT EXISTS width_label TEXT")
+            wrapped.execute("ALTER TABLE extracted_facts ADD COLUMN IF NOT EXISTS cell_ref TEXT")
+            wrapped.execute("ALTER TABLE extracted_facts ADD COLUMN IF NOT EXISTS structure_count INTEGER")
             from .services.auth import seed_default_officer
 
             seed_default_officer(wrapped)
@@ -277,6 +291,9 @@ def init_db(db_path: Path | None = None) -> None:
                 span_m REAL,
                 width_raw TEXT,
                 width_m REAL,
+                width_label TEXT,
+                cell_ref TEXT,
+                structure_count INTEGER,
                 revision TEXT,
                 confidence REAL NOT NULL DEFAULT 1.0,
                 uncertain INTEGER NOT NULL DEFAULT 0,
@@ -373,9 +390,17 @@ def init_db(db_path: Path | None = None) -> None:
             );
             """
         )
+        conn.execute("BEGIN IMMEDIATE")
         cols = {r[1] for r in conn.execute("PRAGMA table_info(findings)").fetchall()}
         if "reviewed_by" not in cols:
             conn.execute("ALTER TABLE findings ADD COLUMN reviewed_by TEXT")
+        fact_columns = {r[1] for r in conn.execute("PRAGMA table_info(extracted_facts)").fetchall()}
+        if "width_label" not in fact_columns:
+            conn.execute("ALTER TABLE extracted_facts ADD COLUMN width_label TEXT")
+        if "cell_ref" not in fact_columns:
+            conn.execute("ALTER TABLE extracted_facts ADD COLUMN cell_ref TEXT")
+        if "structure_count" not in fact_columns:
+            conn.execute("ALTER TABLE extracted_facts ADD COLUMN structure_count INTEGER")
 
         from .services.auth import seed_default_officer
         seed_default_officer(conn)
@@ -558,6 +583,9 @@ def row_to_fact(row: Any, doc_map: dict[int, Any]) -> dict[str, Any]:
         "span_m": row["span_m"],
         "width_raw": row["width_raw"],
         "width_m": row["width_m"],
+        "width_label": row["width_label"],
+        "cell_ref": row["cell_ref"],
+        "structure_count": row["structure_count"],
         "revision": row["revision"],
         "confidence": row["confidence"],
         "uncertain": bool(row["uncertain"]),

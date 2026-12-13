@@ -8,22 +8,21 @@ from typing import Any, Optional
 import httpx
 
 from ..config import OLLAMA_BASE_URL, OLLAMA_ENABLED, OLLAMA_TEXT_MODEL
+from ..parsers.boq_parser import ParsedBOQSpan
 from ..parsers.pdf_parser import ParsedPDF, ParsedTable
 from .normalizer import (
+    WIDTH_INLINE_RE,
     normalize_chainage,
     normalize_length_to_meters,
     normalize_structure_id,
     normalize_structure_type,
+    width_label_from_evidence,
 )
 
 STRUCTURE_ID_RE = re.compile(r"\b([A-Z]{2,5}[-_/]?\d{1,4})\b")
 REVISION_RE = re.compile(r"\b(?:rev(?:ision)?\.?\s*[:\-]?\s*(R\d+|[A-Z]\d+|\d+))\b", re.IGNORECASE)
 SPAN_INLINE_RE = re.compile(
     r"(?:span(?:\s+arrangement)?|clear\s+span)\s*[:\-=]?\s*((?:\d+\s*[xX×]\s*)?\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|meters?|metres?))",
-    re.IGNORECASE,
-)
-WIDTH_INLINE_RE = re.compile(
-    r"(?:carriageway\s+width|overall\s+width|deck\s+width|roadway\s+width|width)\s*[:\-=]?\s*(\d+(?:\.\d+)?\s*(?:mm|cm|m|mtrs?|meters?|metres?))",
     re.IGNORECASE,
 )
 CHAINAGE_MENTION_RE = re.compile(
@@ -79,6 +78,41 @@ class ExtractedFactDraft:
     extraction_method: str
     source_snippet: str
     bbox: Optional[dict[str, float]] = None
+    width_label: Optional[str] = None
+    cell_ref: Optional[str] = None
+    structure_count: Optional[int] = None
+
+
+def extract_boq_spans(
+    rows: list[ParsedBOQSpan], revision: Optional[str]
+) -> list[ExtractedFactDraft]:
+    facts = []
+    for row in rows:
+        structure_type = normalize_structure_type(row.structure_type, strict=True)
+        chainage, chainage_label = normalize_chainage(row.chainage)
+        if not row.unit and not re.search(r"\b(?:mm|cm|m)\b", row.span, re.I):
+            continue
+        span = normalize_length_to_meters(row.span, default_unit=row.unit)
+        if not structure_type or chainage is None or span is None or span <= 0:
+            continue
+        facts.append(ExtractedFactDraft(
+            page_number=1,
+            structure_id=None,
+            structure_type=structure_type,
+            chainage_raw=chainage_label,
+            chainage_m=chainage,
+            span_raw=row.span,
+            span_m=span,
+            width_raw=None,
+            width_m=None,
+            revision=revision,
+            confidence=0.98,
+            uncertain=False,
+            extraction_method="boq_structure_inventory",
+            source_snippet=row.source_snippet,
+            cell_ref=row.cell_ref,
+        ))
+    return facts
 
 
 def check_ollama_status() -> dict[str, Any]:
@@ -149,6 +183,8 @@ def _merge_subheader_rows(
         non_empty = [c.strip() for c in row if c.strip()]
         if non_empty and re.fullmatch(r"\d+\.?", non_empty[0]) and len(non_empty) >= 3:
             break
+        if any(re.fullmatch(r"\d+\s+nos?\.?", cell, re.I) for cell in non_empty):
+            break
         words = re.findall(r"[a-z]+|\([a-z]+\)", joined.lower())
         has_sub_tok = any(w in _SUBHEADER_TOKENS for w in words)
         if not has_sub_tok:
@@ -163,6 +199,40 @@ def _merge_subheader_rows(
                 headers.append(cv)
         start_idx = r_i + 1
     return headers, raw_rows[start_idx:]
+
+
+def _extract_structure_counts(
+    table: ParsedTable, headers: list[str], rows: list[list[str]], revision: Optional[str]
+) -> list[ExtractedFactDraft]:
+    names = [header.strip().lower() for header in headers]
+    if any(re.search(r"\b(?:chainage|span|width)\b", header) for header in names):
+        return []
+    type_index = next((i for i, h in enumerate(names) if h in {"structure", "structure type", "name of the structure"}), None)
+    count_index = next((i for i, h in enumerate(names) if h in {"total number", "total numbers", "total count"}), None)
+    if count_index is None and "total" in names and {"retain", "new construction"}.issubset(names):
+        count_index = names.index("total")
+    if type_index is None or count_index is None:
+        return []
+
+    counts = []
+    for row in rows:
+        if len(row) <= max(type_index, count_index):
+            continue
+        structure = normalize_structure_type(row[type_index], strict=True)
+        if structure is None:
+            structure = normalize_structure_type(row[type_index].rstrip().removesuffix("s"), strict=True)
+        count = re.fullmatch(r"\s*(\d+)\s*(?:nos?\.?)?\s*", row[count_index], re.I)
+        if structure is None or count is None:
+            continue
+        counts.append(ExtractedFactDraft(
+            page_number=table.page_number, structure_id=None, structure_type=structure,
+            chainage_raw=None, chainage_m=None, span_raw=None, span_m=None,
+            width_raw=None, width_m=None, revision=revision, confidence=0.98,
+            uncertain=False, extraction_method="structure_count_summary",
+            source_snippet=" | ".join(f"{h}: {v}" for h, v in zip(headers, row) if h and v)[:500],
+            bbox=table.bbox, structure_count=int(count[1]),
+        ))
+    return counts
 
 
 _HEADING_LINE_RE = re.compile(
@@ -223,17 +293,18 @@ def _extract_from_table(
     context_skip: bool = False,
     context_structure_type: Optional[str] = None,
 ) -> list[ExtractedFactDraft]:
-    if context_skip:
-        return []
     if len(table.headers) <= 2 and any(len(h) > 160 for h in table.headers):
         return []
 
     headers, data_rows = _merge_subheader_rows(table.headers, table.rows)
     if not data_rows:
         return []
+    counts = _extract_structure_counts(table, headers, data_rows, default_rev)
+    if counts:
+        return counts
 
     hdr_joined = " ".join(headers)
-    if NON_STRUCTURE_TABLE_RE.search(hdr_joined):
+    if context_skip or NON_STRUCTURE_TABLE_RE.search(hdr_joined):
         return []
 
     # When pdfplumber inserts mismatched blank spacer columns between headers and rows,
@@ -275,9 +346,19 @@ def _extract_from_table(
 
     if "chainage" not in col_map and "structure_type" not in col_map:
         return []
+    point_columns = {"structure_id", "structure_type", "span", "width"}
+    if "chainage" in col_map and not point_columns.intersection(col_map):
+        chainage_header = eff_headers[col_map["chainage"]]
+        # An interval of road furniture is not a structure at its starting chainage.
+        if re.search(r"\bfrom\b", chainage_header, re.I) and any(
+            re.fullmatch(r"\s*to\s*", header, re.I) for header in eff_headers
+        ):
+            return []
 
     span_unit = "m" if ("span" in col_map and "mm" not in eff_headers[col_map["span"]].lower()) else None
-    width_unit = "m" if ("width" in col_map and "mm" not in eff_headers[col_map["width"]].lower()) else None
+    width_header = eff_headers[col_map["width"]] if "width" in col_map else None
+    width_unit_match = re.search(r"\b(mm|cm|m)\b", width_header or "", re.I)
+    width_unit = width_unit_match[0].lower() if width_unit_match else "m"
 
     facts: list[ExtractedFactDraft] = []
     for raw_row in data_rows:
@@ -292,7 +373,7 @@ def _extract_from_table(
             if v and v not in {"-", "NA", "N/A", "Nil"}:
                 return v
             # If pdfplumber split subcolumns (e.g. LHS/RHS) left empty spacer headers adjacent to role col
-            if not use_compact_alignment and role in {"width", "span", "chainage"}:
+            if not use_compact_alignment and role in {"span", "chainage"}:
                 for off in (-1, 1, 2):
                     ni = i + off
                     if 0 <= ni < len(row) and (ni >= len(eff_headers) or not eff_headers[ni].strip()):
@@ -321,6 +402,10 @@ def _extract_from_table(
         if wd_raw and wd_raw.lower() in {"yes", "no"}:
             wd_raw = None
         wd_m = normalize_length_to_meters(wd_raw, default_unit=width_unit)
+        width_side = re.search(r"\b(?:lhs|rhs)\b", ch_raw or "", re.I)
+        width_label = width_header if wd_m is not None else None
+        if width_label and width_side and not re.search(r"\b(?:lhs|rhs|left|right)\b", width_label, re.I):
+            width_label = f"{width_label} {width_side[0]}"
         rev = cell("revision") or default_rev
 
         if not any([s_id, s_type, ch_m is not None]):
@@ -351,6 +436,7 @@ def _extract_from_table(
                 span_m=sp_m,
                 width_raw=wd_raw,
                 width_m=wd_m,
+                width_label=width_label,
                 revision=rev,
                 confidence=0.85 if uncertain else 0.98,
                 uncertain=uncertain,
@@ -434,7 +520,7 @@ def _extract_from_text_lines(
             sp_m = normalize_length_to_meters(sp_raw)
 
             wd_m_re = WIDTH_INLINE_RE.search(target_text)
-            wd_raw = wd_m_re.group(1) if wd_m_re else None
+            wd_raw = wd_m_re["value"] if wd_m_re else None
             wd_m = normalize_length_to_meters(wd_raw)
 
             if not any([sp_m is not None, wd_m is not None, (ch_m is not None and s_type is not None and s_id is not None)]):
@@ -461,6 +547,7 @@ def _extract_from_text_lines(
                     span_m=sp_m,
                     width_raw=wd_raw,
                     width_m=wd_m,
+                    width_label=wd_m_re["label"] if wd_m_re else None,
                     revision=page_rev,
                     confidence=0.78 if uncertain else 0.92,
                     uncertain=uncertain,
@@ -539,6 +626,7 @@ def _ollama_extract_page(page_text: str, page_number: int, doc_revision: Optiona
                 span_m=sp_m,
                 width_raw=wd_raw,
                 width_m=wd_m,
+                width_label=width_label_from_evidence(quote, wd_raw) or None,
                 revision=doc_revision,
                 confidence=0.82,
                 uncertain=True,
@@ -571,7 +659,8 @@ def extract_facts_from_pdf(parsed_pdf: ParsedPDF, doc_revision: Optional[str] = 
                 context_structure_type=ctx_type,
             )
             for tf in table_facts:
-                existing_keys.add((tf.page_number, tf.chainage_m, tf.structure_type))
+                if tf.structure_count is None:
+                    existing_keys.add((tf.page_number, tf.chainage_m, tf.structure_type))
             facts.extend(table_facts)
 
         # Carry over any new section heading that starts after the last table on this page (e.g. '2.9.8 Flyovers')

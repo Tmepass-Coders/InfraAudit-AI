@@ -57,6 +57,7 @@ def main() -> None:
                     "span_m": f.span_m,
                     "width_raw": f.width_raw,
                     "width_m": f.width_m,
+                    "width_label": f.width_label,
                     "revision": f.revision,
                     "uncertain": f.uncertain,
                     "source_snippet": f.source_snippet,

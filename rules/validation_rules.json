@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Versioned deterministic validation rules for InfraAudit-AI (NHAI DPR Validator). Technical compliance rules remain disabled unless source, edition, clause, and applicability are explicitly verified.",
   "rules": [
     {
@@ -56,6 +56,13 @@
       "name": "Cross-Document Structure Type Consistency",
       "enabled": true,
       "severity_default": "Major"
+    },
+    {
+      "rule_id": "CORE-008",
+      "tier": "Core",
+      "name": "Reported Structure Count Reconciliation",
+      "enabled": true,
+      "severity_default": "Advisory"
     },
     {
       "rule_id": "NEXT-001",

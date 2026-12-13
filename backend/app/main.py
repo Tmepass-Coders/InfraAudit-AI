@@ -45,7 +45,7 @@ from .models import (
     ProjectOut,
     ReviewHistoryEntry,
 )
-from .parsers.boq_parser import parse_boq_excel
+from .parsers.boq_parser import parse_boq_workbook
 from .parsers.drawing_parser import parse_drawing_pdf
 from .parsers.ocr_helper import get_ocr_capabilities
 from .parsers.pdf_parser import parse_pdf
@@ -58,7 +58,7 @@ from .services.auth import (
     verify_password,
 )
 from .services.exporter import export_audit_pdf
-from .services.extractor import check_ollama_status, extract_facts_from_pdf
+from .services.extractor import ExtractedFactDraft, check_ollama_status, extract_boq_spans, extract_facts_from_pdf
 from .services.normalizer import normalize_chainage, normalize_length_to_meters, normalize_structure_id, normalize_structure_type
 from .services.synthetic_demo import generate_synthetic_fixtures
 from .services.validator import load_rules_manifest, run_validation
@@ -842,6 +842,29 @@ def preview_document_page(
         doc.close()
 
 
+def _store_extracted_facts(
+    conn, project_id: int, document_id: int, facts: list[ExtractedFactDraft], now: str
+) -> None:
+    for fact in facts:
+        conn.execute(
+            """
+            INSERT INTO extracted_facts (
+                project_id, document_id, page_number, structure_id, structure_type,
+                chainage_raw, chainage_m, span_raw, span_m, width_raw, width_m, width_label,
+                cell_ref, structure_count, revision, confidence, uncertain, extraction_method, source_snippet,
+                bbox_json, officer_corrected, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                project_id, document_id, fact.page_number, fact.structure_id, fact.structure_type,
+                fact.chainage_raw, fact.chainage_m, fact.span_raw, fact.span_m,
+                fact.width_raw, fact.width_m, fact.width_label, fact.cell_ref, fact.structure_count,
+                fact.revision, fact.confidence, int(fact.uncertain), fact.extraction_method,
+                fact.source_snippet, json.dumps(fact.bbox) if fact.bbox else None, now,
+            ),
+        )
+
+
 @app.post("/api/projects/{project_id}/process")
 def process_project(project_id: int, _: dict = Depends(require_officer)) -> dict:
     with get_conn() as conn:
@@ -863,16 +886,16 @@ def process_project(project_id: int, _: dict = Depends(require_officer)) -> dict
         failed_docs = 0
         unsupported_docs = 0
         for d in docs:
-            file_path = ensure_local_document_file(conn, d)
-            suffix = file_path.suffix.lower()
             doc_rev = d["revision"]
-
+            conn.execute("SAVEPOINT process_document")
             try:
+                file_path = ensure_local_document_file(conn, d)
+                suffix = file_path.suffix.lower()
                 if not file_path.exists():
                     raise FileNotFoundError(f"Stored file not found: {d['filename']}")
 
                 if d["doc_type"] == "boq" and suffix in {".xlsx", ".xlsm", ".xltx"}:
-                    boq_rows, sheet_cnt = parse_boq_excel(file_path)
+                    boq_rows, sheet_cnt, boq_spans = parse_boq_workbook(file_path)
                     for item in boq_rows:
                         conn.execute(
                             """
@@ -900,6 +923,7 @@ def process_project(project_id: int, _: dict = Depends(require_officer)) -> dict
                                 now,
                             ),
                         )
+                    _store_extracted_facts(conn, project_id, d["id"], extract_boq_spans(boq_spans, doc_rev), now)
                     conn.execute(
                         "UPDATE documents SET page_count = ?, status = 'processed', parse_method = 'openpyxl' WHERE id = ?",
                         (sheet_cnt, d["id"]),
@@ -914,37 +938,7 @@ def process_project(project_id: int, _: dict = Depends(require_officer)) -> dict
                         parsed = parse_pdf(file_path)
 
                     facts = extract_facts_from_pdf(parsed, doc_revision=doc_rev)
-                    for f in facts:
-                        conn.execute(
-                            """
-                            INSERT INTO extracted_facts (
-                                project_id, document_id, page_number, structure_id, structure_type,
-                                chainage_raw, chainage_m, span_raw, span_m, width_raw, width_m,
-                                revision, confidence, uncertain, extraction_method, source_snippet,
-                                bbox_json, officer_corrected, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                            """,
-                            (
-                                project_id,
-                                d["id"],
-                                f.page_number,
-                                f.structure_id,
-                                f.structure_type,
-                                f.chainage_raw,
-                                f.chainage_m,
-                                f.span_raw,
-                                f.span_m,
-                                f.width_raw,
-                                f.width_m,
-                                f.revision,
-                                f.confidence,
-                                int(f.uncertain),
-                                f.extraction_method,
-                                f.source_snippet,
-                                json.dumps(f.bbox) if f.bbox else None,
-                                now,
-                            ),
-                        )
+                    _store_extracted_facts(conn, project_id, d["id"], facts, now)
                     conn.execute(
                         "UPDATE documents SET page_count = ?, revision = COALESCE(revision, ?), status = 'processed', parse_method = ? WHERE id = ?",
                         (parsed.page_count, doc_rev, parsed.parse_method, d["id"]),
@@ -957,12 +951,15 @@ def process_project(project_id: int, _: dict = Depends(require_officer)) -> dict
                     )
                     unsupported_docs += 1
             except Exception as exc:
+                conn.execute("ROLLBACK TO SAVEPOINT process_document")
                 err_tag = f"error:{type(exc).__name__}: {str(exc)[:140]}"
                 conn.execute(
                     "UPDATE documents SET status = 'failed', parse_method = ? WHERE id = ?",
                     (err_tag, d["id"]),
                 )
                 failed_docs += 1
+            finally:
+                conn.execute("RELEASE SAVEPOINT process_document")
 
         # Reload normalized records and run validation
         doc_rows = conn.execute("SELECT * FROM documents WHERE project_id = ?", (project_id,)).fetchall()
@@ -1008,6 +1005,8 @@ def update_fact(fact_id: int, patch: FactPatch, _: dict = Depends(require_office
         row = conn.execute("SELECT * FROM extracted_facts WHERE id = ?", (fact_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Extracted fact not found")
+        if row["structure_count"] is not None:
+            raise HTTPException(status_code=400, detail="Review reported totals through their findings")
 
         s_id = normalize_structure_id(patch.structure_id) if patch.structure_id is not None else row["structure_id"]
         s_type = normalize_structure_type(patch.structure_type) if patch.structure_type is not None else row["structure_type"]

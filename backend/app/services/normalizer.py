@@ -67,6 +67,65 @@ LENGTH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_WIDTH_KINDS = (
+    ("footpath", r"foot\s*path|sidewalk|pedestrian\s+walkway"),
+    ("shoulder", r"shoulder"),
+    ("median", r"median"),
+    ("service road", r"service\s+road"),
+    ("carriageway", r"carriageway|mcw|cw"),
+    ("roadway", r"roadway"),
+    ("deck", r"deck"),
+    ("slab", r"slab"),
+    ("overall", r"overall"),
+)
+_WIDTH_SIDES = (("left", r"left|lhs"), ("right", r"right|rhs"))
+
+
+def width_scope(label: str, width_raw: str | None = None) -> tuple[str, str, str, bool] | None:
+    """Identify comparable width measurements from the original source label."""
+    kinds = [kind for kind, pattern in _WIDTH_KINDS if re.search(rf"\b(?:{pattern})\b", label, re.I)]
+    # "Overall deck width" is a deck measurement. "Overall" is also used alone.
+    if "overall" in kinds and len(kinds) > 1:
+        kinds.remove("overall")
+    sides = [side for side, pattern in _WIDTH_SIDES if re.search(rf"\b(?:{pattern})\b", label, re.I)]
+    stages = re.findall(r"\b(?:existing|proposed)\b", label.lower())
+    if len(kinds) != 1 or len(sides) > 1 or len(set(stages)) > 1:
+        return None
+    multiplier = re.match(r"\s*(\d+)\s*[xX×]", width_raw or "")
+    combined = bool(re.search(r"\b(?:total|combined|overall)\b", label, re.I)) or (
+        multiplier is not None and int(multiplier[1]) > 1
+    )
+    return kinds[0], next(iter(sides), ""), next(iter(stages), ""), combined
+
+
+WIDTH_INLINE_RE = re.compile(
+    r"\b(?P<label>(?:(?:existing|proposed|total|combined|overall|clear|left|right|lhs|rhs|"
+    r"carriageway|roadway|deck|slab|foot\s*path|sidewalk|pedestrian\s+walkway|shoulder|median|"
+    r"main|service\s+road|mcw|cw)\s+)*width)"
+    r"(?:\s*\((?:m|cm|mm)\))?\s*[:\-=]?\s*"
+    r"(?P<value>(?:\d+\s*[xX×]\s*)?\d+(?:\.\d+)?\s*(?:mm|cm|mtrs?|meters?|metres?|m)\b)",
+    re.IGNORECASE,
+)
+
+
+def width_label_from_evidence(snippet: str, width_raw: str | None) -> str:
+    """Recover a width label when older extracted records have only source text."""
+    if not width_raw:
+        return ""
+    raw_value = width_raw.strip().casefold()
+    labels = set()
+    for part in snippet.split("|"):
+        header, _, value = part.partition(":")
+        if value.strip().casefold() == raw_value and re.search(r"\b(?:width|carriageway|mcw|cw)\b", header, re.I):
+            labels.add(header.strip())
+    labels.update(
+        match["label"]
+        for match in WIDTH_INLINE_RE.finditer(snippet)
+        if match["value"].strip().casefold() == raw_value
+    )
+    scopes = {width_scope(label) for label in labels}
+    return min(labels, key=len) if len(scopes) == 1 and None not in scopes else ""
+
 
 def normalize_chainage(raw: Optional[str]) -> tuple[Optional[float], Optional[str]]:
     """Convert chainage strings like '12+450', 'Km 12.450', or '12450 m' to (meters, '12+450')."""

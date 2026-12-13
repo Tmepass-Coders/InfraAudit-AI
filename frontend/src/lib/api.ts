@@ -73,6 +73,9 @@ export interface ExtractedFact {
   span_m: number | null;
   width_raw: string | null;
   width_m: number | null;
+  width_label?: string | null;
+  cell_ref?: string | null;
+  structure_count?: number | null;
   revision: string | null;
   confidence: number;
   uncertain: boolean;

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -49,7 +50,7 @@ def export_audit_pdf(
     story: list[Any] = [
         Paragraph(f"InfraAudit-AI — DPR Validation Audit Report", title_style),
         Paragraph(
-            f"Project: <b>{project['name']}</b> ({project['highway_code']}) | "
+            f"Project: <b>{escape(project['name'])}</b> ({escape(project['highway_code'])}) | "
             f"Disclaimer: Machine-assisted engineering review findings; final approval rests with NHAI reviewing officers.",
             subtitle_style,
         ),
@@ -96,25 +97,27 @@ def export_audit_pdf(
         for idx, f in enumerate(findings, start=1):
             ev_lines = []
             for ev in f.get("evidence", []):
-                loc = f"{ev.get('document_name')} (p.{ev.get('page_number')})"
+                loc = escape(ev.get("document_name") or "")
                 if ev.get("cell_ref"):
-                    loc += f" [{ev['cell_ref']}]"
-                ev_lines.append(f"• {loc}: {ev.get('snippet', '')}")
+                    loc += f" [{escape(ev['cell_ref'])}]"
+                elif ev.get("page_number"):
+                    loc += f" (p.{ev['page_number']})"
+                ev_lines.append(f"• {loc}: {escape(ev.get('snippet') or '')}")
             ev_html = "<br/>".join(ev_lines) or "No evidence attached."
 
             story.append(
                 Paragraph(
-                    f"<b>{idx}. [{f['severity']}] {f['title']}</b> "
+                    f"<b>{idx}. [{f['severity']}] {escape(f['title'])}</b> "
                     f"<i>(Rule: {f['rule_id']} | Status: {f['review_status']})</i>",
                     body_style,
                 )
             )
-            story.append(Paragraph(f"{f['summary']}", body_style))
-            story.append(Paragraph(f"<b>Suggested action:</b> {f['suggested_action']}", body_style))
+            story.append(Paragraph(escape(f["summary"]), body_style))
+            story.append(Paragraph(f"<b>Suggested action:</b> {escape(f['suggested_action'])}", body_style))
             story.append(Paragraph(f"<b>Evidence:</b><br/>{ev_html}", body_style))
             if f.get("reviewed_by") or f.get("officer_note"):
-                by_str = f" ({f['reviewed_by']})" if f.get("reviewed_by") else ""
-                note_str = f.get("officer_note") or "Status recorded."
+                by_str = f" ({escape(f['reviewed_by'])})" if f.get("reviewed_by") else ""
+                note_str = escape(f.get("officer_note") or "Status recorded.")
                 story.append(Paragraph(f"<b>Officer review{by_str}:</b> {note_str}", body_style))
             story.append(Spacer(1, 8))
 

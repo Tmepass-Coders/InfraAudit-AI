@@ -204,7 +204,7 @@ def test_end_to_end_pipeline(isolated_env):
 
     rules_resp = client.get("/api/rules")
     assert rules_resp.status_code == 200
-    assert rules_resp.json()["version"] == "1.0.0"
+    assert rules_resp.json()["version"] == "1.1.0"
 
     # Delete document & project cleanup
     del_doc = client.delete(f"/api/projects/{project_id}/documents/{dpr_doc['id']}", headers=headers)
@@ -612,6 +612,153 @@ def test_split_span_nos_x_length_columns():
     assert facts[0].span_m == 14.0
 
 
+def test_width_validation_requires_matching_scope_and_distinct_documents():
+    from dataclasses import asdict
+
+    from app.parsers.pdf_parser import ParsedTable
+    from app.services.extractor import _extract_from_table
+    from app.services.validator import run_validation
+
+    def width(document_id, label, value, *, location="15+120"):
+        table = ParsedTable(
+            page_number=1,
+            table_index=1,
+            headers=["Structure ID", "Structure Type", "Chainage", label],
+            rows=[["MNB-09", "Minor Bridge", location, value]],
+        )
+        fact, = _extract_from_table(table, "R1")
+        return dict(
+            asdict(fact),
+            document_id=document_id,
+            document_name=f"source-{document_id}.pdf",
+            doc_type="technical_schedule",
+        )
+
+    def checks(*facts):
+        return [f for f in run_validation(list(facts), [], []) if f.rule_id == "CORE-001"]
+
+    assert not checks(
+        width(1, "Footpath Width (m) Left", "1.2"),
+        width(2, "Total Proposed Width (m) MCW", "24"),
+    )
+    assert not checks(width(1, "Deck Width (m)", "8"), width(2, "Carriageway Width (m)", "7"))
+    assert not checks(width(1, "Existing Deck Width", "8 m"), width(2, "Proposed Deck Width", "7 m"))
+    assert not checks(
+        width(1, "Carriageway Width", "8 m", location="15+120 (LHS)"),
+        width(2, "Carriageway Width", "7 m", location="15+120 (RHS)"),
+    )
+    assert not checks(width(1, "Carriageway Width", "2 x 7 m"), width(2, "Carriageway Width", "7 m"))
+    assert not checks(width(1, "Carriageway Width", "8 m"), width(1, "Carriageway Width", "7 m"))
+
+    millimetres = width(1, "Carriageway Width (mm)", "7500")
+    metres = width(2, "Carriageway Width (m)", "7.0")
+    assert millimetres["width_m"] == 7.5
+    assert metres["width_label"] == "Carriageway Width (m)"
+    finding, = checks(millimetres, metres)
+    assert finding.severity == "Major"
+    assert len(finding.evidence) == 2
+
+    # Saved facts created before the schema change may only have raw source snippets.
+    del metres["width_label"]
+    assert len(checks(millimetres, metres)) == 1
+
+
+def test_non_structure_chainage_ranges_do_not_inherit_a_structure_type():
+    from app.parsers.pdf_parser import ParsedTable
+    from app.services.extractor import _extract_from_table
+
+    table = ParsedTable(
+        page_number=2,
+        table_index=1,
+        headers=["Sr. No.", "Design Chainage (Km) From", "To", "Length (m)", "Total Length (m)"],
+        rows=[["1", "15+120", "15+200", "80", "80"]],
+    )
+    assert _extract_from_table(table, "R1", context_structure_type="minor_bridge") == []
+
+
+def test_reported_summary_counts_flag_distinct_totals_for_review():
+    from dataclasses import asdict
+
+    from app.parsers.pdf_parser import ParsedTable
+    from app.services.extractor import _extract_from_table
+    from app.services.validator import run_validation
+
+    report = ParsedTable(
+        page_number=3, table_index=1,
+        headers=["Structure", "Retain", "New Construction", "Total"],
+        rows=[["Pedestrian Underpass", "-", "11 Nos.", "11 Nos."], ["Major Bridge", "1", "4", "5"]],
+    )
+    schedule = ParsedTable(
+        page_number=7, table_index=1,
+        headers=["", "Name of the", "", ""],
+        rows=[
+            ["Sr. No.", "", "Total Numbers", "Remarks"],
+            ["", "Structure", "", ""],
+            ["12", "PUP", "12", "-"],
+            ["13", "Major Bridge", "5", "-"],
+        ],
+    )
+    facts = [
+        dict(asdict(fact), document_id=i, document_name=f"{doc_type}.pdf", doc_type=doc_type)
+        for i, (table, doc_type) in enumerate(((report, "dpr_report"), (schedule, "technical_schedule")), 1)
+        for fact in _extract_from_table(table, "R1")
+    ]
+    finding, = run_validation(facts, [], [])
+    assert finding.rule_id == "CORE-008"
+    assert finding.severity == "Advisory"
+    assert [ev["normalized_value"] for ev in finding.evidence] == ["11", "12"]
+    assert [ev["page_number"] for ev in finding.evidence] == [3, 7]
+
+
+def test_schedule_boq_proposed_span_check_uses_pdf_and_cell_evidence(isolated_env, tmp_path):
+    import openpyxl
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
+
+    client, _ = isolated_env
+    headers = _login_demo(client)
+    schedule = tmp_path / "schedule.pdf"
+    rows = [
+        ["Structure Type", "Design Chainage", "Proposed Span (m)"],
+        ["Minor Bridge", "15+120", "2 x 8.0"],
+        ["Minor Bridge", "15+240", "2 x 7.0"],
+    ]
+    table = Table(rows)
+    table.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 1, "#000000")]))
+    SimpleDocTemplate(str(schedule)).build([table])
+
+    workbook_path = tmp_path / "boq.xlsx"
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Bridge Inventory"
+    sheet.append(["Chainage", "Structure", "Proposed structure (No. x Span) (m)", None, None])
+    sheet.append([15120, "Minor Bridge", 2, "x", 7.5])
+    sheet.append([15240, "Minor Bridge", 2, "x", 7.0])
+    workbook.save(workbook_path)
+
+    project_id = client.post("/api/projects", headers=headers, json={"name": "Proposed span checks"}).json()["id"]
+    base = f"/api/projects/{project_id}"
+    for doc_type, path in (("technical_schedule", schedule), ("boq", workbook_path)):
+        upload = client.post(
+            base + "/documents",
+            headers=headers,
+            data={"doc_type": doc_type},
+            files={"file": (path.name, path.read_bytes())},
+        )
+        assert upload.status_code == 200
+    process = client.post(base + "/process", headers=headers)
+    assert process.status_code == 200
+    assert process.json()["documents_succeeded"] == 2
+    findings = client.get(base + "/findings", headers=headers).json()
+    difference, = [f for f in findings if f["rule_id"] == "CORE-002"]
+    assert difference["chainage_display"] == "15+120"
+    assert difference["severity"] == "Major"
+    pdf, cell = difference["evidence"]
+    assert pdf["document_name"] == "schedule.pdf"
+    assert pdf["normalized_value"] == "16.0 m"
+    assert cell["cell_ref"] == "Bridge Inventory!C2:E2"
+    assert cell["normalized_value"] == "15.0 m"
+
+
 def _parse_boq_to_dicts(xlsx_path: Path, doc_id: int = 1) -> tuple[list[dict], list[dict]]:
     from app.parsers.boq_parser import parse_boq_excel
 
@@ -778,9 +925,14 @@ def test_revalidation_transactional_and_legacy_db_compat(isolated_env, monkeypat
         json={"review_status": "accepted", "officer_note": "Keep on rollback"},
     )
 
-    # Simulate legacy DB lacking finding_review_history table
+    # Simulate records saved before review history and typed extraction were added.
     with sqlite3.connect(db.DB_PATH) as raw:
         raw.execute("DROP TABLE finding_review_history")
+        raw.execute("ALTER TABLE extracted_facts DROP COLUMN width_label")
+        raw.execute("ALTER TABLE extracted_facts DROP COLUMN cell_ref")
+        raw.execute("ALTER TABLE extracted_facts DROP COLUMN structure_count")
+    db.init_db(db.DB_PATH)
+    assert client.get(f"/api/projects/{pid}/facts", headers=headers).status_code == 200
 
     # Opening connection migrates table seamlessly and rollback preserves state on error
     def _boom(*_a, **_kw):
@@ -797,7 +949,9 @@ def test_revalidation_transactional_and_legacy_db_compat(isolated_env, monkeypat
     assert kept["officer_note"] == "Keep on rollback"
 
 
-def test_difficult_or_unsupported_docs_isolated_and_package_continues(isolated_env):
+def test_difficult_or_unsupported_docs_isolated_and_package_continues(isolated_env, monkeypatch):
+    from app import main
+
     client, fixtures_dir = isolated_env
     headers = _login_demo(client)
     pid = client.post(
@@ -858,6 +1012,34 @@ def test_difficult_or_unsupported_docs_isolated_and_package_continues(isolated_e
     titles = " | ".join(f["title"] for f in findings)
     assert "Document skipped (failed) — corrupt_schedule.pdf" in titles
     assert "Document skipped (unsupported_format) — alignment.kmz" in titles
+    assert all(f["rule_id"] != "CORE-003" for f in findings)
+
+    schedule = fixtures_dir / "synthetic_technical_schedule.pdf"
+    upload = client.post(
+        f"/api/projects/{pid}/documents",
+        data={"doc_type": "technical_schedule", "revision": "R1"},
+        files={"file": (schedule.name, schedule.read_bytes(), "application/pdf")},
+        headers=headers,
+    )
+    assert upload.status_code == 200
+    schedule_id = upload.json()["id"]
+    store = main._store_extracted_facts
+
+    def simulate_interruption(conn, project_id, document_id, facts, now):
+        store(conn, project_id, document_id, facts, now)
+        if document_id == schedule_id:
+            raise RuntimeError("Interrupted after writing facts")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(main, "_store_extracted_facts", simulate_interruption)
+        proc = client.post(f"/api/projects/{pid}/process", headers=headers)
+        assert proc.json()["documents_succeeded"] == 1
+    fact_url = f"/api/projects/{pid}/facts"
+    assert all(f["document_id"] != schedule_id for f in client.get(fact_url, headers=headers).json())
+
+    retry = client.post(f"/api/projects/{pid}/process", headers=headers)
+    assert retry.json()["documents_succeeded"] == 2
+    assert any(f["document_id"] == schedule_id for f in client.get(fact_url, headers=headers).json())
 
 
 def test_chunk_retry_idempotent_and_hosted_size_cap(isolated_env, monkeypatch: pytest.MonkeyPatch):

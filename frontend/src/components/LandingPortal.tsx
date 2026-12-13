@@ -719,7 +719,7 @@ export default function LandingPortal({ onAuthenticated }: LandingPortalProps) {
                     Rule Catalog
                   </div>
                   <div className="text-sm font-bold text-[#0153ab] mt-0.5">
-                    {rules ? `v${rules.version} (${activeRuleCount} active)` : "v1.0.0"}
+                    {rules ? `v${rules.version} (${activeRuleCount} active)` : "—"}
                   </div>
                 </div>
               </div>

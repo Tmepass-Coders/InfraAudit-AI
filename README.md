@@ -44,7 +44,7 @@ InfraAudit-AI/
 │   │       ├── exporter.py          # ReportLab PDF audit report generator (with officer attribution)
 │   │       └── synthetic_demo.py    # On-demand synthetic NH-48 DPR/Schedule/GAD/BOQ generator
 │   ├── tests/
-│   │   └── test_pipeline.py         # Pytest suite (20 tests: normalizers, auth/cookie, chunked retry/413, review history, BOQ sections, E2E, failure isolation)
+│   │   └── test_pipeline.py         # API pipeline, extraction, review history, and recovery tests
 │   ├── requirements.txt             # Production dependencies (Vercel + local)
 │   └── requirements-dev.txt         # Local dev/test dependencies (includes pytest)
 ├── frontend/
@@ -87,13 +87,14 @@ InfraAudit-AI/
    - Optional local LLM fallback via **Ollama** (`qwen2.5:3b`) only on unparsed pages, with strict JSON schema and source-substring verification so ungrounded values are discarded.
 4. **Normalize:** Canonicalizes chainages (`12+450`, `Km 12.450`, `CH 14+200`), converts dimensions (`7500 mm` → `7.5 m`, `2 x 4.0 m` → `8.0 m`), and normalizes structure types (`MNB` → `minor_bridge`, `RCC Box Culvert` → `box_culvert`).
 5. **Validate (`rules/validation_rules.json`):**
-   - `CORE-001` — Cross-document width consistency (`Major` / `Critical`)
-   - `CORE-002` — Cross-document span consistency (`Major` / `Critical`)
+   - `CORE-001` — Cross-document width consistency for the same dimension, side, stage, and aggregation (`Major` / `Critical`)
+   - `CORE-002` — Cross-document span consistency, including explicitly proposed Schedule-to-BOQ spans at the same chainage and structure type (`Major` / `Critical`)
    - `CORE-003` — Missing structure across uploaded core documents (`Major`)
    - `CORE-004` — Duplicate structure entry within the same document (`Minor`)
    - `CORE-005` — Uncertain or incomplete extracted parameters (`Advisory`)
    - `CORE-006` — Cross-document chainage consistency (`Major` / `Critical`)
    - `CORE-007` — Cross-document structure type consistency (`Major`)
+   - `CORE-008` — Differences between published DPR and Technical Schedule structure counts (`Advisory`)
    - `NEXT-001` — BOQ line-item arithmetic (`Quantity × Rate = Amount`, `Major`)
    - `NEXT-002` — BOQ section subtotal & grand total verification without double-counting subtotals (`Critical`, or `Advisory` when scope is ambiguous/inclusive)
    - `NEXT-003` — Document revision mismatch across project files (`Minor`)
@@ -139,13 +140,14 @@ ollama pull qwen2.5:3b
 cd frontend && npm run build
 ```
 
-### Verified Local & Production Results
-- **Pytest (`backend/tests/test_pipeline.py`):** `20 passed` — covers normalizers, officer auth (`HttpOnly` cookie / Bearer / `?token=` rejection), E2E pipeline, demo loader, chainage/type/revision rules, Schedule C filter, multipage & split `Nos × Span` table extraction, raster PDF explicit warning, CAD `PyMuPDF` fallback, BOQ subheader/dimension-total skips, **section-scoped BOQ totals + ambiguous `Advisory`**, **transactional review-history preservation across revalidation (SQLite & legacy schema compat)**, **corrupt/unsupported document isolation**, and **chunked upload retry idempotency + `VERCEL=1` `25 MB` HTTP `413` limit**.
-- **Synthetic Benchmark (`scripts/evaluate_prototype.py` — Toy Fixture Only):** `~40–45 ms` end-to-end processing, `6/6` ground-truth fact matches (`fact_recall: 1.0`), `discrepancy_precision: 1.0`, `discrepancy_recall: 1.0` across `6` findings. *(Kept strictly separate from real-sample metrics below.)*
-- **Real NHAI Sample Evaluation (`NH-753B`, git-ignored 42-case Dev/Held-Out Benchmark):**
-  - Core `4`-file package (`10.03 MB`, `162` PDF pp., `74` Excel sheets) improved from baseline (`28.6%` case accuracy, `1,005` findings, `P=0.167`, `R=0.231`) to post-tuning **`34/42` (`81.0%`)** (`26.31 s` eval / `23.28 s` at `607.5 MB` peak RSS, `279` facts, `275` findings, `P=0.857`, `R=0.462`; held-out `22` cases: `31.8% → 77.3%`, `P=0.667`, `R=0.333`, with `9` cases flagged provisional for domain-engineer confirmation; `data/exports/nh753b_local_audit_report.pdf` saved locally git-ignored).
-  - Large local alignment drawing (`NH 753B - Plan & Profile.pdf`, `355.75 MB`, `83` pp.) completed locally in **`27.83 s`** (`1,529.7 MB` peak RSS, `114` facts, `1` OCR-candidate flagged).
-- **Hosted Upload Caps & Live Vercel Production (`https://infraaudit-ai.vercel.app`):** Direct uploads switch automatically at `3.5 MB` to `1 MB` chunked parts (up to `3` automatic retries per chunk, `30 s` timeout) up to the enforced **`25 MB` hosted limit** (`HTTP 413` beyond `25 MB`); multi-hundred-MB CAD drawings run locally via `./scripts/run_dev.sh`. Verified live against Neon Postgres: `HttpOnly` cookie auth, `?token=` rejection, synthetic demo + PNG previews, **revalidation review preservation + `finding_review_history`**, corrupt/unsupported document isolation, **`3.6 MB` browser chunk upload with simulated `HTTP 503` `(retry 1)` recovery**, ReportLab PDF export, and `0` error logs via `vercel logs`.
+### Verified results
+
+- **Regression and demo:** 24 backend tests passed, the Next.js production build passed, and a fresh local Chrome session completed sign-in, demo processing, three highlighted previews, officer review and PDF download.
+- **Synthetic benchmark:** 6 of 6 expected facts and all 6 expected rule categories matched the constructed fixture.
+- **NH-753B benchmark:** The four-file official sample contains 162 PDF pages and 74 workbook sheets. It completed in 26.99 s with 618.6 MiB peak RSS, generating 270 findings. The fixed 42-case evaluation passed 36 cases overall and 18 of 22 held-out cases. On the held-out finding subset, the tool detected 2 of 6 expected findings and generated zero false positives. Nine labels remain provisional.
+- **Scope and limits:** The updated run eliminated the five incomparable Critical width flags. It added evidence-backed proposed-span checks between schedules and BOQ inventory and advisory summary-count comparisons. Hosted uploads are capped at 25 MB. The local runner processed a 355.75 MiB alignment drawing as part of an extended package.
+
+See the [technical documentation](docs/TECHNICAL_DOCS.md) for the evaluation method, resource measurements, and scope of the findings.
 
 ### 3. Run the Application Locally
 ```bash
@@ -157,7 +159,7 @@ cd frontend && npm run build
 ### Key API Endpoints
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/health`, `GET /api/rules` | Check backend/Ollama/OCR status and rules manifest (`v1.0.0`) |
+| `GET /api/health`, `GET /api/rules` | Check backend/Ollama/OCR status and rules manifest (`v1.1.0`) |
 | `POST /api/auth/login`, `POST /api/auth/register`, `GET /api/auth/me`, `POST /api/auth/logout` | Officer sign-in, registration, session verification, and sign-out |
 | `POST /api/demo/load` | Create and process a ready-to-inspect synthetic demo project |
 | `POST /api/projects`, `GET /api/projects`, `DELETE /api/projects/{id}` | Create, list, and delete DPR validation projects |

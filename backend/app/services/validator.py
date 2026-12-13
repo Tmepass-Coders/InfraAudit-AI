@@ -4,6 +4,7 @@ import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Any, Optional
 
 from ..config import (
@@ -13,7 +14,7 @@ from ..config import (
     SPAN_TOLERANCE_M,
     WIDTH_TOLERANCE_M,
 )
-from .normalizer import display_structure_type, format_chainage
+from .normalizer import display_structure_type, format_chainage, width_label_from_evidence, width_scope
 
 
 @dataclass
@@ -31,7 +32,7 @@ class FindingDraft:
 
 
 DEFAULT_RULES_MANIFEST: dict[str, Any] = {
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "Default deterministic validation rules for InfraAudit-AI.",
     "rules": [
         {"rule_id": "CORE-001", "tier": "Core", "name": "Cross-Document Width Consistency", "enabled": True, "tolerance_m": 0.05, "severity_default": "Major", "severity_critical_threshold_m": 0.5},
@@ -41,6 +42,7 @@ DEFAULT_RULES_MANIFEST: dict[str, Any] = {
         {"rule_id": "CORE-005", "tier": "Core", "name": "Uncertain or Incomplete Extracted Parameters", "enabled": True, "severity_default": "Advisory"},
         {"rule_id": "CORE-006", "tier": "Core", "name": "Cross-Document Chainage Consistency", "enabled": True, "tolerance_m": 5.0, "severity_default": "Major", "severity_critical_threshold_m": 50.0},
         {"rule_id": "CORE-007", "tier": "Core", "name": "Cross-Document Structure Type Consistency", "enabled": True, "severity_default": "Major"},
+        {"rule_id": "CORE-008", "tier": "Core", "name": "Reported Structure Count Reconciliation", "enabled": True, "severity_default": "Advisory"},
         {"rule_id": "NEXT-001", "tier": "Next", "name": "BOQ Line Item Arithmetic (Quantity x Rate = Amount)", "enabled": True, "tolerance_inr": 1.0, "severity_default": "Major"},
         {"rule_id": "NEXT-002", "tier": "Next", "name": "BOQ Section/Grand Total Arithmetic", "enabled": True, "tolerance_inr": 1.0, "severity_default": "Critical"},
         {"rule_id": "NEXT-003", "tier": "Next", "name": "Document Revision Mismatch", "enabled": True, "severity_default": "Minor"},
@@ -71,7 +73,149 @@ def _fact_evidence(fact: dict[str, Any], raw_val: Optional[str], norm_val: Optio
         "normalized_value": norm_val,
         "snippet": fact["source_snippet"],
         "bbox": fact.get("bbox"),
+        **({"cell_ref": fact["cell_ref"]} if fact.get("cell_ref") else {}),
     }
+
+
+def _check_widths(facts: list[dict[str, Any]], key: str, structure: str, chainage: str | None, rule: dict) -> list[FindingDraft]:
+    by_scope = defaultdict(list)
+    for fact in facts:
+        if fact.get("width_m") is None:
+            continue
+        raw_width = fact.get("width_raw")
+        label = fact.get("width_label") or width_label_from_evidence(fact["source_snippet"], raw_width)
+        scope = width_scope(label, raw_width)
+        if scope:
+            by_scope[scope].append(fact)
+
+    findings = []
+    tolerance = rule.get("tolerance_m", WIDTH_TOLERANCE_M)
+    critical = rule.get("severity_critical_threshold_m", 0.5)
+    for (kind, side, phase, combined), comparable in by_scope.items():
+        differences = (
+            abs(a["width_m"] - b["width_m"])
+            for a, b in combinations(comparable, 2)
+            if a["document_id"] != b["document_id"]
+        )
+        difference = round(max(differences, default=0.0), 3)
+        if difference <= tolerance:
+            continue
+        label = " ".join(part for part in (phase, side, "combined" if combined else "", kind) if part)
+        details = "; ".join(
+            f"{fact['document_name']} p.{fact['page_number']} reports {fact['width_m']} m ({fact.get('width_raw')})"
+            for fact in comparable
+        )
+        findings.append(FindingDraft(
+            rule_id="CORE-001",
+            category="Cross-Document Consistency",
+            severity="Critical" if difference > critical else "Major",
+            title=f"Possible {label} width discrepancy — {structure} ({key})",
+            summary=f"{details}. Maximum cross-document difference: {difference} m.",
+            structure_key=key,
+            chainage_display=chainage,
+            suggested_action=f"Verify the approved {label} width and reconcile the cited documents.",
+            clause_ref=None,
+            evidence=[
+                _fact_evidence(fact, fact.get("width_raw"), f"{fact['width_m']} m")
+                for fact in comparable
+            ],
+        ))
+    return findings
+
+
+def _check_boq_spans(
+    pdf_facts: list[dict[str, Any]], boq_spans: list[dict[str, Any]], rule: dict
+) -> list[FindingDraft]:
+    """Compare explicit proposed totals at the same structure type and chainage."""
+    schedule_spans = defaultdict(list)
+    for fact in pdf_facts:
+        if (
+            fact["doc_type"] == "technical_schedule"
+            and fact.get("structure_type")
+            and fact.get("chainage_m") is not None
+            and fact.get("span_m") is not None
+            and re.search(r"\b(?:proposed|prop\.?)\s+(?:clear\s+)?span\b", fact["source_snippet"], re.I)
+        ):
+            schedule_spans[(fact["structure_type"], fact["chainage_m"])].append(fact)
+
+    # A repeated inventory row or multiple distinct schedule values need manual matching.
+    by_location = defaultdict(list)
+    for fact in boq_spans:
+        by_location[(fact["structure_type"], fact["chainage_m"])].append(fact)
+
+    findings = []
+    tolerance = rule.get("tolerance_m", SPAN_TOLERANCE_M)
+    critical = rule.get("severity_critical_threshold_m", 1.0)
+    for location, rows in by_location.items():
+        schedules = schedule_spans[location]
+        if (
+            len(rows) != 1
+            or not schedules
+            or len({fact["span_m"] for fact in schedules}) != 1
+        ):
+            continue
+        sheet_row, schedule = rows[0], schedules[0]
+        difference = round(abs(schedule["span_m"] - sheet_row["span_m"]), 3)
+        if difference <= tolerance:
+            continue
+        structure_type, chainage_m = location
+        chainage = format_chainage(chainage_m)
+        findings.append(FindingDraft(
+            rule_id="CORE-002",
+            category="Cross-Document Consistency",
+            severity="Critical" if difference > critical else "Major",
+            title=f"Proposed span discrepancy between schedule and BOQ — {display_structure_type(structure_type)} ({chainage})",
+            summary=(
+                f"{schedule['document_name']} p.{schedule['page_number']} lists {schedule['span_m']} m. "
+                f"{sheet_row['document_name']} [{sheet_row['cell_ref']}] lists {sheet_row['span_m']} m. "
+                f"Difference: {difference} m."
+            ),
+            structure_key=f"{structure_type}@{chainage}",
+            chainage_display=chainage,
+            suggested_action="Verify that both sources refer to the same proposed structure and reconcile the span arrangement.",
+            clause_ref=None,
+            evidence=[
+                _fact_evidence(fact, fact.get("span_raw"), f"{fact['span_m']} m")
+                for fact in (schedule, sheet_row)
+            ],
+        ))
+    return findings
+
+
+def _check_summary_counts(count_facts: list[dict[str, Any]]) -> list[FindingDraft]:
+    counts = defaultdict(lambda: defaultdict(list))
+    for fact in count_facts:
+        counts[fact["structure_type"]][fact["doc_type"]].append(fact)
+
+    findings = []
+    for structure_type, sources in counts.items():
+        report = sources["dpr_report"]
+        schedule = sources["technical_schedule"]
+        if len({f["structure_count"] for f in report}) != 1 or len({f["structure_count"] for f in schedule}) != 1:
+            continue
+        report_row, schedule_row = report[0], schedule[0]
+        if report_row["structure_count"] == schedule_row["structure_count"]:
+            continue
+        name = display_structure_type(structure_type)
+        findings.append(FindingDraft(
+            rule_id="CORE-008",
+            category="Completeness & Consistency",
+            severity="Advisory",
+            title=f"Reported {name} counts differ",
+            summary=(
+                f"{report_row['document_name']} p.{report_row['page_number']} lists {report_row['structure_count']}. "
+                f"{schedule_row['document_name']} p.{schedule_row['page_number']} lists {schedule_row['structure_count']}."
+            ),
+            structure_key=f"{structure_type}:summary_count",
+            chainage_display=None,
+            suggested_action="Reconcile the summary tables after checking segment coverage and how each document counts retained structures.",
+            clause_ref=None,
+            evidence=[
+                _fact_evidence(fact, str(fact["structure_count"]), str(fact["structure_count"]))
+                for fact in (report_row, schedule_row)
+            ],
+        ))
+    return findings
 
 
 def _group_facts(facts: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -309,6 +453,9 @@ def run_validation(
 ) -> list[FindingDraft]:
     rules = load_rules()
     findings: list[FindingDraft] = []
+    boq_spans = [f for f in facts if f.get("extraction_method") == "boq_structure_inventory"]
+    count_facts = [f for f in facts if f.get("structure_count") is not None]
+    facts = [f for f in facts if f["doc_type"] != "boq" and f.get("structure_count") is None]
 
     def rule_enabled(rule_id: str) -> bool:
         r = rules.get(rule_id)
@@ -362,6 +509,7 @@ def run_validation(
         d["doc_type"]
         for d in documents
         if d["doc_type"] in {"dpr_report", "technical_schedule", "gad_drawing"}
+        and d.get("status", "processed") == "processed"
     }
 
     for key, group_facts in groups.items():
@@ -373,35 +521,7 @@ def run_validation(
 
         # CORE-001: Width consistency
         if rule_enabled("CORE-001"):
-            width_facts = [f for f in group_facts if f.get("width_m") is not None]
-            if len(width_facts) >= 2:
-                vals = [f["width_m"] for f in width_facts]
-                diff = round(max(vals) - min(vals), 3)
-                tol = rules.get("CORE-001", {}).get("tolerance_m", WIDTH_TOLERANCE_M)
-                crit_thresh = rules.get("CORE-001", {}).get("severity_critical_threshold_m", 0.5)
-                if diff > tol:
-                    sev = "Critical" if diff > crit_thresh else "Major"
-                    detail_parts = [
-                        f"{f['document_name']} p.{f['page_number']} reports {f['width_m']} m ({f.get('width_raw')})"
-                        for f in width_facts
-                    ]
-                    findings.append(
-                        FindingDraft(
-                            rule_id="CORE-001",
-                            category="Cross-Document Consistency",
-                            severity=sev,
-                            title=f"Possible width discrepancy — {stype_disp} ({key})",
-                            summary=f"{'; '.join(detail_parts)}. Difference: {diff} m.",
-                            structure_key=key,
-                            chainage_display=ch_disp,
-                            suggested_action="Verify approved carriageway/deck width and reconcile DPR, schedule, and GAD drawing.",
-                            clause_ref=None,
-                            evidence=[
-                                _fact_evidence(f, f.get("width_raw"), f"{f['width_m']} m")
-                                for f in width_facts
-                            ],
-                        )
-                    )
+            findings.extend(_check_widths(group_facts, key, stype_disp, ch_disp, rules.get("CORE-001", {})))
 
         # CORE-002: Span consistency
         if rule_enabled("CORE-002"):
@@ -519,6 +639,11 @@ def run_validation(
                         ],
                     )
                 )
+
+    if rule_enabled("CORE-002") and boq_spans:
+        findings.extend(_check_boq_spans(facts, boq_spans, rules.get("CORE-002", {})))
+    if rule_enabled("CORE-008") and count_facts:
+        findings.extend(_check_summary_counts(count_facts))
 
     # 3. Uncertain extractions (CORE-005)
     if rule_enabled("CORE-005"):
