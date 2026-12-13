@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import json
+import os
 import shutil
 import uuid
 from pathlib import Path
@@ -14,6 +15,8 @@ import pymupdf
 
 from .config import BASE_DIR, BOQ_AMOUNT_TOLERANCE_INR, DATA_DIR, EXPORT_DIR, UPLOAD_DIR, ensure_dirs
 from .db import (
+    assemble_upload_chunks,
+    delete_upload_chunks,
     ensure_local_document_file,
     get_conn,
     init_db,
@@ -21,11 +24,13 @@ from .db import (
     row_to_fact,
     row_to_finding,
     save_document_blob,
+    save_upload_chunk,
     utc_now,
 )
 from .models import (
     AuthResponse,
     BOQItemOut,
+    ChunkCompleteRequest,
     DocumentOut,
     DocumentType,
     ExtractedFactOut,
@@ -316,29 +321,38 @@ def get_project(project_id: int, _: dict = Depends(require_officer)) -> ProjectO
         )
 
 
-@app.post("/api/projects/{project_id}/documents", response_model=DocumentOut)
-def upload_document(
-    project_id: int,
-    doc_type: DocumentType = Form(...),
-    revision: Optional[str] = Form(default=None),
-    file: UploadFile = File(...),
-    _: dict = Depends(require_officer),
-) -> DocumentOut:
-    ensure_dirs()
-    with get_conn() as conn:
-        proj = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
-        if not proj:
-            raise HTTPException(status_code=404, detail="Project not found")
+MAX_HOSTED_CHUNK_BYTES = 4 * 1024 * 1024
+MAX_HOSTED_DOCUMENT_BYTES = 25 * 1024 * 1024
 
-    safe_name = Path(file.filename or "upload.bin").name
+
+def _persist_uploaded_document(
+    project_id: int,
+    filename: str,
+    doc_type: DocumentType,
+    revision: Optional[str],
+    file_bytes: bytes,
+) -> DocumentOut:
+    if os.getenv("VERCEL") and len(file_bytes) > MAX_HOSTED_DOCUMENT_BYTES:
+        mb = len(file_bytes) / (1024 * 1024)
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"File '{filename}' ({mb:.1f} MB) exceeds the 25 MB hosted Vercel limit. "
+                "Run locally via ./scripts/run_dev.sh for multi-hundred-MB NHAI DPR drawings."
+            ),
+        )
+    ensure_dirs()
+    safe_name = Path(filename or "upload.bin").name
     proj_dir = UPLOAD_DIR / f"project_{project_id}"
     proj_dir.mkdir(parents=True, exist_ok=True)
     stored_path = proj_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
-    file_bytes = file.file.read()
     stored_path.write_bytes(file_bytes)
 
     now = utc_now()
     with get_conn() as conn:
+        proj = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
         doc_id = insert_and_get_id(
             conn,
             """
@@ -359,6 +373,85 @@ def upload_document(
         status="uploaded",
         parse_method=None,
         uploaded_at=now,
+    )
+
+
+@app.post("/api/projects/{project_id}/documents", response_model=DocumentOut)
+def upload_document(
+    project_id: int,
+    doc_type: DocumentType = Form(...),
+    revision: Optional[str] = Form(default=None),
+    file: UploadFile = File(...),
+    _: dict = Depends(require_officer),
+) -> DocumentOut:
+    file_bytes = file.file.read()
+    return _persist_uploaded_document(
+        project_id=project_id,
+        filename=file.filename or "upload.bin",
+        doc_type=doc_type,
+        revision=revision,
+        file_bytes=file_bytes,
+    )
+
+
+@app.post("/api/projects/{project_id}/documents/chunks")
+def upload_document_chunk(
+    project_id: int,
+    upload_id: str = Form(...),
+    chunk_index: int = Form(..., ge=0, le=63),
+    total_chunks: int = Form(..., ge=1, le=64),
+    chunk: UploadFile = File(...),
+    _: dict = Depends(require_officer),
+) -> dict:
+    if chunk_index >= total_chunks:
+        raise HTTPException(status_code=400, detail="chunk_index must be < total_chunks")
+    chunk_bytes = chunk.file.read()
+    if not chunk_bytes:
+        raise HTTPException(status_code=400, detail="Empty upload chunk")
+    if os.getenv("VERCEL") and len(chunk_bytes) > MAX_HOSTED_CHUNK_BYTES:
+        raise HTTPException(status_code=413, detail="Chunk exceeds 4 MB Vercel payload limit")
+
+    now = utc_now()
+    with get_conn() as conn:
+        proj = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        save_upload_chunk(conn, upload_id, project_id, chunk_index, chunk_bytes, now)
+
+    return {
+        "upload_id": upload_id,
+        "chunk_index": chunk_index,
+        "total_chunks": total_chunks,
+        "received_bytes": len(chunk_bytes),
+    }
+
+
+@app.post("/api/projects/{project_id}/documents/complete", response_model=DocumentOut)
+def complete_chunked_upload(
+    project_id: int,
+    payload: ChunkCompleteRequest,
+    _: dict = Depends(require_officer),
+) -> DocumentOut:
+    with get_conn() as conn:
+        proj = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        file_bytes = assemble_upload_chunks(
+            conn, payload.upload_id, project_id, payload.total_chunks
+        )
+        if not file_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Incomplete or missing upload chunks; please retry upload.",
+            )
+        delete_upload_chunks(conn, payload.upload_id)
+
+    return _persist_uploaded_document(
+        project_id=project_id,
+        filename=payload.filename,
+        doc_type=payload.doc_type,
+        revision=payload.revision,
+        file_bytes=file_bytes,
     )
 
 

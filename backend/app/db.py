@@ -169,12 +169,22 @@ def _init_postgres(db_url: str) -> None:
             expires_at TEXT NOT NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS upload_chunks (
+            upload_id TEXT NOT NULL,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL,
+            chunk_bytes BYTEA NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (upload_id, chunk_index)
+        )
+        """,
     ]
 
     with psycopg.connect(db_url, row_factory=dict_row) as raw_conn:
         wrapped = _PgConnWrapper(raw_conn)
-        # Fast-path check before taking advisory lock
-        exists_row = wrapped.execute("SELECT to_regclass('public.officers') AS tbl").fetchone()
+        # Fast-path check on latest schema table before taking advisory lock
+        exists_row = wrapped.execute("SELECT to_regclass('public.upload_chunks') AS tbl").fetchone()
         if exists_row and exists_row["tbl"] is not None:
             _PG_INITIALIZED = True
             return
@@ -313,6 +323,15 @@ def init_db(db_path: Path | None = None) -> None:
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS upload_chunks (
+                upload_id TEXT NOT NULL,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                chunk_index INTEGER NOT NULL,
+                chunk_bytes BLOB NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (upload_id, chunk_index)
+            );
             """
         )
         cols = {r[1] for r in conn.execute("PRAGMA table_info(findings)").fetchall()}
@@ -350,6 +369,18 @@ def get_conn(db_path: Path | None = None) -> Iterator[Any]:
     conn = sqlite3.connect(target)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS upload_chunks (
+            upload_id TEXT NOT NULL,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL,
+            chunk_bytes BLOB NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (upload_id, chunk_index)
+        );
+        """
+    )
     try:
         yield conn
         conn.commit()
@@ -364,6 +395,50 @@ def insert_and_get_id(conn: Any, sql: str, params: tuple | list) -> int:
         return int(row["id"])
     cur = conn.execute(sql, params)
     return int(cur.lastrowid)
+
+
+def save_upload_chunk(
+    conn: Any,
+    upload_id: str,
+    project_id: int,
+    chunk_index: int,
+    chunk_bytes: bytes,
+    created_at: str,
+) -> None:
+    if getattr(conn, "is_pg", False):
+        import psycopg
+
+        conn.execute(
+            "INSERT INTO upload_chunks (upload_id, project_id, chunk_index, chunk_bytes, created_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (upload_id, chunk_index) DO UPDATE SET chunk_bytes = EXCLUDED.chunk_bytes, created_at = EXCLUDED.created_at",
+            (upload_id, project_id, chunk_index, psycopg.Binary(chunk_bytes), created_at),
+        )
+    else:
+        conn.execute(
+            "INSERT OR REPLACE INTO upload_chunks (upload_id, project_id, chunk_index, chunk_bytes, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (upload_id, project_id, chunk_index, sqlite3.Binary(chunk_bytes), created_at),
+        )
+
+
+def assemble_upload_chunks(
+    conn: Any, upload_id: str, project_id: int, total_chunks: int
+) -> Optional[bytes]:
+    rows = conn.execute(
+        "SELECT chunk_index, chunk_bytes FROM upload_chunks WHERE upload_id = ? AND project_id = ? ORDER BY chunk_index ASC",
+        (upload_id, project_id),
+    ).fetchall()
+    if len(rows) != total_chunks:
+        return None
+    indices = [int(r["chunk_index"]) for r in rows]
+    if indices != list(range(total_chunks)):
+        return None
+    return b"".join(bytes(r["chunk_bytes"]) for r in rows)
+
+
+def delete_upload_chunks(conn: Any, upload_id: str) -> None:
+    conn.execute("DELETE FROM upload_chunks WHERE upload_id = ?", (upload_id,))
 
 
 def save_document_blob(conn: Any, document_id: int, content: bytes) -> None:

@@ -33,6 +33,7 @@ import {
   getAuthToken,
   HealthStatus,
   logoutOfficer,
+  MAX_VERCEL_CHUNKED_BYTES,
   OfficerProfile,
   openAuthenticatedFile,
   pagePreviewUrl,
@@ -41,6 +42,7 @@ import {
   ReviewStatus,
   RulesManifest,
   Severity,
+  uploadProjectDocument,
 } from "@/lib/api";
 import {
   GovFooter,
@@ -65,8 +67,6 @@ const DOC_TYPE_LABEL: Record<DocumentType, string> = {
   boq: "BOQ (Excel)",
   other: "Other",
 };
-
-const MAX_VERCEL_UPLOAD_BYTES = 4.5 * 1024 * 1024;
 
 function AuthPreviewImage({
   srcUrl,
@@ -346,25 +346,28 @@ export default function HomePage() {
       typeof window !== "undefined" &&
       window.location.hostname !== "localhost" &&
       window.location.hostname !== "127.0.0.1";
-    if (isHostedVercel && uploadFile.size > MAX_VERCEL_UPLOAD_BYTES) {
+    if (isHostedVercel && uploadFile.size > MAX_VERCEL_CHUNKED_BYTES) {
       const sizeMb = (uploadFile.size / (1024 * 1024)).toFixed(1);
       setErrorMsg(
-        `File "${uploadFile.name}" (${sizeMb} MB) exceeds Vercel's 4.5 MB serverless upload limit. Run locally via ./scripts/run_dev.sh for multi-hundred-page NHAI DPRs or upload smaller chapter extracts.`
+        `File "${uploadFile.name}" (${sizeMb} MB) exceeds the 25 MB hosted Vercel limit. Run locally via ./scripts/run_dev.sh for multi-hundred-MB NHAI CAD/alignment drawings.`
       );
       return;
     }
     setBusy(true);
     setErrorMsg(null);
+    const uploadedName = uploadFile.name;
     try {
-      const fd = new FormData();
-      fd.append("doc_type", uploadType);
-      if (uploadRevision.trim()) fd.append("revision", uploadRevision.trim());
-      fd.append("file", uploadFile);
-      await apiFetch<ProjectDocument>(
-        `/api/projects/${activeProjectId}/documents`,
-        { method: "POST", body: fd }
+      await uploadProjectDocument(
+        activeProjectId,
+        uploadFile,
+        uploadType,
+        uploadRevision,
+        (chunkNum, totalChunks) => {
+          setStatusMsg(
+            `Uploading ${uploadedName}: chunk ${chunkNum}/${totalChunks} (2 MB parts)...`
+          );
+        }
       );
-      const uploadedName = uploadFile.name;
       setUploadFile(null);
       setUploadRevision("");
       await loadProjectDetails(activeProjectId);
@@ -904,12 +907,13 @@ export default function HomePage() {
                         className="w-full text-sm border border-slate-300 rounded-lg p-2"
                       />
                       <p className="text-[11px] text-slate-500 mt-1">
-                        PDF, XLSX, or XLSM. Hosted Vercel demo enforces a 4.5 MB
-                        request limit; use{" "}
+                        PDF, XLSX, or XLSM. Files over 3.5 MB automatically
+                        upload in 2 MB chunks (up to 25 MB on hosted Vercel);
+                        use{" "}
                         <code className="bg-slate-100 px-1 rounded">
                           ./scripts/run_dev.sh
                         </code>{" "}
-                        locally for multi-hundred-page NHAI DPRs.
+                        locally for 200+ MB CAD drawings.
                       </p>
                     </div>
                     <button

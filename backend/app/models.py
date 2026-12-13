@@ -36,6 +36,14 @@ class DocumentOut(BaseModel):
     uploaded_at: str
 
 
+class ChunkCompleteRequest(BaseModel):
+    upload_id: str = Field(..., min_length=4, max_length=80)
+    filename: str = Field(..., min_length=1, max_length=255)
+    doc_type: DocumentType
+    revision: Optional[str] = None
+    total_chunks: int = Field(..., ge=1, le=64)
+
+
 class BoundingBox(BaseModel):
     x0: float
     y0: float

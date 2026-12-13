@@ -524,3 +524,64 @@ def test_boq_parser_skips_column_index_subheader_and_dimension_totals(tmp_path: 
     assert "4" not in descs
     total_descs = [r.description for r in rows if r.is_total_row]
     assert total_descs == ["Total Amount"]
+
+
+def test_chunked_upload_reassembles_and_processes_pdf(isolated_env):
+    client, fixtures_dir = isolated_env
+    headers = _login_demo(client)
+
+    proj_id = client.post(
+        "/api/projects",
+        json={"name": "Chunked Upload Test", "highway_code": "NH-48"},
+        headers=headers,
+    ).json()["id"]
+
+    pdf_bytes = (fixtures_dir / "synthetic_dpr_report.pdf").read_bytes()
+    split_at = len(pdf_bytes) // 2
+    parts = [pdf_bytes[:split_at], pdf_bytes[split_at:]]
+    upload_id = "test-chunked-001"
+
+    for idx, part in enumerate(parts):
+        resp = client.post(
+            f"/api/projects/{proj_id}/documents/chunks",
+            data={"upload_id": upload_id, "chunk_index": idx, "total_chunks": len(parts)},
+            files={"chunk": (f"dpr.pdf.part{idx}", part, "application/octet-stream")},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+
+    # Reject incomplete chunk count
+    bad = client.post(
+        f"/api/projects/{proj_id}/documents/complete",
+        json={
+            "upload_id": upload_id,
+            "filename": "synthetic_dpr_report.pdf",
+            "doc_type": "dpr_report",
+            "revision": "R1",
+            "total_chunks": 3,
+        },
+        headers=headers,
+    )
+    assert bad.status_code == 400
+
+    done = client.post(
+        f"/api/projects/{proj_id}/documents/complete",
+        json={
+            "upload_id": upload_id,
+            "filename": "synthetic_dpr_report.pdf",
+            "doc_type": "dpr_report",
+            "revision": "R1",
+            "total_chunks": len(parts),
+        },
+        headers=headers,
+    )
+    assert done.status_code == 200, done.text
+    doc_id = done.json()["id"]
+
+    # Assembled PDF must process and render page preview
+    proc = client.post(f"/api/projects/{proj_id}/process", headers=headers)
+    assert proc.status_code == 200 and proc.json()["facts_extracted"] >= 1
+    prev = client.get(
+        f"/api/projects/{proj_id}/documents/{doc_id}/pages/1/preview", headers=headers
+    )
+    assert prev.status_code == 200 and prev.content[:4] == b"\x89PNG"

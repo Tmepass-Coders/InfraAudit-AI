@@ -44,7 +44,7 @@ InfraAudit-AI/
 │   │       ├── exporter.py          # ReportLab PDF audit report generator (with officer attribution)
 │   │       └── synthetic_demo.py    # On-demand synthetic NH-48 DPR/Schedule/GAD/BOQ generator
 │   ├── tests/
-│   │   └── test_pipeline.py         # Pytest suite (13 tests: normalizers, auth/cookie, E2E, rules, CAD fallback, BOQ, Schedule C)
+│   │   └── test_pipeline.py         # Pytest suite (14 tests: normalizers, auth/cookie, chunked uploads, E2E, rules, CAD fallback, BOQ, Schedule C)
 │   ├── requirements.txt             # Production dependencies (Vercel + local)
 │   └── requirements-dev.txt         # Local dev/test dependencies (includes pytest)
 ├── frontend/

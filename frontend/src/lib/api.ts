@@ -320,3 +320,64 @@ export async function openAuthenticatedFile(
     setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
   }
 }
+
+export const DIRECT_UPLOAD_MAX_BYTES = 3.5 * 1024 * 1024;
+export const CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
+export const MAX_VERCEL_CHUNKED_BYTES = 25 * 1024 * 1024;
+
+export async function uploadProjectDocument(
+  projectId: number,
+  file: File,
+  docType: DocumentType,
+  revision?: string,
+  onChunkProgress?: (chunkNum: number, totalChunks: number) => void
+): Promise<ProjectDocument> {
+  const cleanRev = revision?.trim() || "";
+  if (file.size <= DIRECT_UPLOAD_MAX_BYTES) {
+    const fd = new FormData();
+    fd.append("doc_type", docType);
+    if (cleanRev) fd.append("revision", cleanRev);
+    fd.append("file", file);
+    return apiFetch<ProjectDocument>(`/api/projects/${projectId}/documents`, {
+      method: "POST",
+      body: fd,
+    });
+  }
+
+  const totalChunks = Math.ceil(file.size / CHUNK_SIZE_BYTES);
+  const uploadId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `up_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+  for (let i = 0; i < totalChunks; i++) {
+    onChunkProgress?.(i + 1, totalChunks);
+    const start = i * CHUNK_SIZE_BYTES;
+    const end = Math.min(file.size, start + CHUNK_SIZE_BYTES);
+    const slice = file.slice(start, end);
+    const fd = new FormData();
+    fd.append("upload_id", uploadId);
+    fd.append("chunk_index", String(i));
+    fd.append("total_chunks", String(totalChunks));
+    fd.append("chunk", slice, `${file.name}.part${i}`);
+    await apiFetch(`/api/projects/${projectId}/documents/chunks`, {
+      method: "POST",
+      body: fd,
+    });
+  }
+
+  return apiFetch<ProjectDocument>(
+    `/api/projects/${projectId}/documents/complete`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        upload_id: uploadId,
+        filename: file.name,
+        doc_type: docType,
+        revision: cleanRev || null,
+        total_chunks: totalChunks,
+      }),
+    }
+  );
+}
