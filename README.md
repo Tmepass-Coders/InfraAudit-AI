@@ -49,9 +49,10 @@ InfraAudit-AI/
 │   └── requirements-dev.txt         # Local dev/test dependencies (includes pytest)
 ├── frontend/
 │   ├── src/
-│   │   ├── app/login/page.tsx       # NHAI Officer Sign-In & Registration portal (Rajmargyatra-inspired UI)
-│   │   ├── app/page.tsx             # Protected DPR Workbench (Dashboard, Upload, Extraction & BOQ, Evidence, Export)
+│   │   ├── app/login/page.tsx       # Direct /login route rendering LandingPortal
+│   │   ├── app/page.tsx             # Root landing page (when signed out) & Protected DPR Workbench (when signed in)
 │   │   ├── app/icon.svg             # App favicon
+│   │   ├── components/LandingPortal.tsx # Rajmargyatra-inspired NHAI landing page & officer sign-in portal
 │   │   ├── components/PortalChrome.tsx # Shared Gov header, highway signboards, and gantry footer
 │   │   └── lib/api.ts               # Typed FastAPI client (Bearer + HttpOnly cookie auth; zero URL token leaks)
 │   └── package.json
@@ -150,7 +151,7 @@ cd frontend && npm run build
 ```bash
 ./scripts/run_dev.sh
 ```
-- **Frontend UI:** `http://localhost:3000` (redirects to `/login` when signed out)
+- **Frontend UI:** `http://localhost:3000` (opens the landing page directly when signed out; switches straight into the workbench upon sign-in)
 - **FastAPI Backend & Docs:** `http://127.0.0.1:8000` (`http://127.0.0.1:8000/docs`)
 
 ### Key API Endpoints

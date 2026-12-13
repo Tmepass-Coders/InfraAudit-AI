@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -23,6 +22,7 @@ import {
 import {
   apiFetch,
   BOQItem,
+  clearAuthSession,
   documentFileUrl,
   DocumentType,
   exportReportUrl,
@@ -31,6 +31,7 @@ import {
   fetchCurrentOfficer,
   Finding,
   getAuthToken,
+  getStoredOfficer,
   HealthStatus,
   logoutOfficer,
   MAX_VERCEL_CHUNKED_BYTES,
@@ -44,6 +45,7 @@ import {
   Severity,
   uploadProjectDocument,
 } from "@/lib/api";
+import LandingPortal from "@/components/LandingPortal";
 import {
   GovFooter,
   GovTopBar,
@@ -126,7 +128,6 @@ function AuthPreviewImage({
 }
 
 export default function HomePage() {
-  const router = useRouter();
   const [officer, setOfficer] = useState<OfficerProfile | null>(null);
   const [authReady, setAuthReady] = useState(false);
 
@@ -223,8 +224,12 @@ export default function HomePage() {
   useEffect(() => {
     const tok = getAuthToken();
     if (!tok) {
-      router.replace("/login");
       return;
+    }
+    const stored = getStoredOfficer();
+    if (stored) {
+      setOfficer(stored);
+      setAuthReady(true);
     }
     fetchCurrentOfficer()
       .then((profile) => {
@@ -234,9 +239,11 @@ export default function HomePage() {
         loadProjects();
       })
       .catch(() => {
-        router.replace("/login");
+        clearAuthSession();
+        setOfficer(null);
+        setAuthReady(false);
       });
-  }, [router, loadSystemMeta, loadProjects]);
+  }, [loadSystemMeta, loadProjects]);
 
   useEffect(() => {
     setDocuments([]);
@@ -485,14 +492,22 @@ export default function HomePage() {
 
   async function handleSignOut() {
     await logoutOfficer();
-    router.replace("/login");
+    setOfficer(null);
+    setAuthReady(false);
+    setProjects([]);
+    setActiveProjectId(null);
   }
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#0F2942] flex items-center justify-center text-white text-sm">
-        Verifying NHAI officer session...
-      </div>
+      <LandingPortal
+        onAuthenticated={(profile) => {
+          setOfficer(profile);
+          setAuthReady(true);
+          loadSystemMeta();
+          loadProjects();
+        }}
+      />
     );
   }
 
