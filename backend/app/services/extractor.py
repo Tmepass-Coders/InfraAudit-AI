@@ -76,7 +76,7 @@ def check_ollama_status() -> dict[str, Any]:
 
 def _col_role(header: str) -> Optional[str]:
     h = re.sub(r"\s+", " ", header.lower().strip())
-    if re.search(r"\b(struct(?:ure)?\s*id|str\s*id|bridge\s*no|culvert\s*no|id|sl\.?\s*no)\b", h):
+    if re.search(r"\b(struct(?:ure)?\s*id|str\s*id|bridge\s*no|culvert\s*no|id)\b", h):
         return "structure_id"
     if re.search(r"\b(width|cw|carriageway)\b", h):
         return "width"
@@ -91,12 +91,35 @@ def _col_role(header: str) -> Optional[str]:
     return None
 
 
+NON_STRUCTURE_TABLE_RE = re.compile(
+    r"\b(road\s+signs|nos\.?\s+of\s+trees|lighting|number\s+of\s+markings|road\s+studs|speed\s+breaker|toll\s+lanes)\b",
+    re.IGNORECASE,
+)
+
+
 def _extract_from_table(table: ParsedTable, default_rev: Optional[str]) -> list[ExtractedFactDraft]:
+    if len(table.headers) <= 2 and any(len(h) > 160 for h in table.headers):
+        return []
+    hdr_joined = " ".join(table.headers)
+    if NON_STRUCTURE_TABLE_RE.search(hdr_joined):
+        return []
+
     col_map: dict[str, int] = {}
     for idx, h in enumerate(table.headers):
         role = _col_role(h)
         if role and role not in col_map:
             col_map[role] = idx
+
+    # If 'chainage' only matched a generic 'location' header, require at least one valid chainage value in that column
+    if "chainage" in col_map:
+        ch_hdr = table.headers[col_map["chainage"]].lower()
+        if "location" in ch_hdr and "chainage" not in ch_hdr and "km" not in ch_hdr:
+            has_valid_ch = any(
+                col_map["chainage"] < len(r) and normalize_chainage(r[col_map["chainage"]])[0] is not None
+                for r in table.rows
+            )
+            if not has_valid_ch:
+                col_map.pop("chainage", None)
 
     if "chainage" not in col_map and "structure_type" not in col_map:
         return []
@@ -111,7 +134,7 @@ def _extract_from_table(table: ParsedTable, default_rev: Optional[str]) -> list[
             return v if v and v not in {"-", "NA", "N/A"} else None
 
         s_id = normalize_structure_id(cell("structure_id"))
-        s_type = normalize_structure_type(cell("structure_type"))
+        s_type = normalize_structure_type(cell("structure_type"), strict=True)
         ch_raw = cell("chainage")
         ch_m, ch_canon = normalize_chainage(ch_raw)
         sp_raw = cell("span")
@@ -120,7 +143,9 @@ def _extract_from_table(table: ParsedTable, default_rev: Optional[str]) -> list[
         wd_m = normalize_length_to_meters(wd_raw)
         rev = cell("revision") or default_rev
 
-        if not any([s_id, s_type, ch_m is not None, sp_m is not None, wd_m is not None]):
+        if not any([s_id, s_type, ch_m is not None]):
+            continue
+        if not any([ch_m is not None, sp_m is not None, wd_m is not None]):
             continue
 
         uncertain = (ch_raw is not None and ch_m is None) or (sp_raw is not None and sp_m is None) or (wd_raw is not None and wd_m is None) or (s_type is None and s_id is None)
@@ -171,6 +196,9 @@ def _extract_from_text_lines(
         for idx, line in enumerate(lines):
             if idx in used_line_indices:
                 continue
+            if line.bbox and page.height > 0:
+                if line.bbox["y0"] > page.height * 0.90 or line.bbox["y1"] < page.height * 0.05:
+                    continue
 
             ch_m_match = CHAINAGE_MENTION_RE.search(line.text)
             st_match = STRUCTURE_TYPE_RE.search(line.text)

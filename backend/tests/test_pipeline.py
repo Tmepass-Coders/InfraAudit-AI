@@ -282,3 +282,35 @@ def test_chainage_and_type_mismatch_rules():
     rule_ids = {f.rule_id for f in findings}
     assert "CORE-006" in rule_ids
     assert "CORE-007" in rule_ids
+
+
+def test_non_structure_facility_tables_ignored():
+    from app.parsers.pdf_parser import ParsedPDF, ParsedPDFPage, ParsedTable
+    from app.services.extractor import extract_facts_from_pdf
+
+    page = ParsedPDFPage(
+        page_number=12,
+        width=595.0,
+        height=842.0,
+        text="Transverse Markings",
+        tables=[
+            ParsedTable(
+                page_number=12,
+                table_index=1,
+                headers=["Type", "Location", "Width", "Length", "No."],
+                rows=[
+                    ["STOP", "Junction", "2.05", "1.25", "57"],
+                    ["Triangular", "Speed Breaker", "0.5", "1.0", "57"],
+                ],
+            ),
+            ParsedTable(
+                page_number=12,
+                table_index=2,
+                headers=["Sr. No.", "Road Signs", "Number", "Remarks"],
+                rows=[["1", "Stop signs", "68", "At Minor Intersections"]],
+            ),
+        ],
+    )
+    parsed = ParsedPDF(filename="schedule_c.pdf", page_count=1, pages=[page], parse_method="pymupdf+pdfplumber")
+    facts = extract_facts_from_pdf(parsed)
+    assert facts == []

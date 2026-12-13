@@ -29,10 +29,33 @@ class FindingDraft:
     evidence: list[dict[str, Any]]
 
 
-def load_rules() -> dict[str, dict[str, Any]]:
+DEFAULT_RULES_MANIFEST: dict[str, Any] = {
+    "version": "1.0.0",
+    "description": "Default deterministic validation rules for InfraAudit-AI.",
+    "rules": [
+        {"rule_id": "CORE-001", "tier": "Core", "name": "Cross-Document Width Consistency", "enabled": True, "tolerance_m": 0.05, "severity_default": "Major", "severity_critical_threshold_m": 0.5},
+        {"rule_id": "CORE-002", "tier": "Core", "name": "Cross-Document Span Consistency", "enabled": True, "tolerance_m": 0.05, "severity_default": "Major", "severity_critical_threshold_m": 1.0},
+        {"rule_id": "CORE-003", "tier": "Core", "name": "Missing Structure Across Core Documents", "enabled": True, "severity_default": "Major"},
+        {"rule_id": "CORE-004", "tier": "Core", "name": "Duplicate Structure Entry Within Document", "enabled": True, "severity_default": "Minor"},
+        {"rule_id": "CORE-005", "tier": "Core", "name": "Uncertain or Incomplete Extracted Parameters", "enabled": True, "severity_default": "Advisory"},
+        {"rule_id": "CORE-006", "tier": "Core", "name": "Cross-Document Chainage Consistency", "enabled": True, "tolerance_m": 5.0, "severity_default": "Major", "severity_critical_threshold_m": 50.0},
+        {"rule_id": "CORE-007", "tier": "Core", "name": "Cross-Document Structure Type Consistency", "enabled": True, "severity_default": "Major"},
+        {"rule_id": "NEXT-001", "tier": "Next", "name": "BOQ Line Item Arithmetic (Quantity x Rate = Amount)", "enabled": True, "tolerance_inr": 1.0, "severity_default": "Major"},
+        {"rule_id": "NEXT-002", "tier": "Next", "name": "BOQ Section/Grand Total Arithmetic", "enabled": True, "tolerance_inr": 1.0, "severity_default": "Critical"},
+        {"rule_id": "NEXT-003", "tier": "Next", "name": "Document Revision Mismatch", "enabled": True, "severity_default": "Minor"},
+        {"rule_id": "ADV-IRC-001", "tier": "Advanced", "name": "IRC/MoRTH Geometric Standard Check", "enabled": False, "clause_verified": False, "source": "Pending verification against official NHAI/IRC edition", "applicability": "Disabled until source, edition, clause, and applicability are verified by domain engineer."},
+    ],
+}
+
+
+def load_rules_manifest() -> dict[str, Any]:
     if not RULES_PATH.exists():
-        return {}
-    data = json.loads(RULES_PATH.read_text(encoding="utf-8"))
+        return DEFAULT_RULES_MANIFEST
+    return json.loads(RULES_PATH.read_text(encoding="utf-8"))
+
+
+def load_rules() -> dict[str, dict[str, Any]]:
+    data = load_rules_manifest()
     return {r["rule_id"]: r for r in data.get("rules", [])}
 
 

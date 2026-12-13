@@ -31,13 +31,14 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(candidate, f"{salt_hex}${expected_hex}")
 
 
-def seed_default_officer(conn: sqlite3.Connection) -> None:
-    count = conn.execute("SELECT COUNT(*) FROM officers").fetchone()[0]
+def seed_default_officer(conn: Any) -> None:
+    count = conn.execute("SELECT COUNT(*) AS cnt FROM officers").fetchone()["cnt"]
     if count == 0:
         conn.execute(
             """
             INSERT INTO officers (officer_id, full_name, designation, region, password_hash, is_active, created_at)
             VALUES (?, ?, ?, ?, ?, 1, ?)
+            ON CONFLICT (officer_id) DO NOTHING
             """,
             (
                 DEMO_OFFICER_ID,
@@ -50,7 +51,7 @@ def seed_default_officer(conn: sqlite3.Connection) -> None:
         )
 
 
-def row_to_officer(row: sqlite3.Row) -> dict[str, Any]:
+def row_to_officer(row: Any) -> dict[str, Any]:
     return {
         "id": row["id"],
         "officer_id": row["officer_id"],
@@ -61,7 +62,7 @@ def row_to_officer(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def create_session(conn: sqlite3.Connection, officer_pk: int) -> str:
+def create_session(conn: Any, officer_pk: int) -> str:
     token = secrets.token_urlsafe(32)
     now_dt = datetime.now(timezone.utc)
     expires_dt = now_dt + timedelta(hours=SESSION_TTL_HOURS)
@@ -72,7 +73,7 @@ def create_session(conn: sqlite3.Connection, officer_pk: int) -> str:
     return token
 
 
-def resolve_session(conn: sqlite3.Connection, token: str) -> Optional[dict[str, Any]]:
+def resolve_session(conn: Any, token: str) -> Optional[dict[str, Any]]:
     if not token:
         return None
     row = conn.execute(

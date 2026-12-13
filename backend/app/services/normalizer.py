@@ -120,15 +120,17 @@ def normalize_length_to_meters(raw: Optional[str]) -> Optional[float]:
     return round(multiplier * meters, 4)
 
 
-def normalize_structure_type(raw: Optional[str]) -> Optional[str]:
+def normalize_structure_type(raw: Optional[str], strict: bool = False) -> Optional[str]:
     if not raw:
         return None
     cleaned = re.sub(r"\s+", " ", raw.strip().lower())
     if cleaned in STRUCTURE_ALIASES:
         return STRUCTURE_ALIASES[cleaned]
     for alias, canonical in sorted(STRUCTURE_ALIASES.items(), key=lambda kv: -len(kv[0])):
-        if alias in cleaned:
+        if re.search(rf"\b{re.escape(alias)}\b", cleaned):
             return canonical
+    if strict:
+        return None
     return re.sub(r"[^a-z0-9]+", "_", cleaned).strip("_") or None
 
 

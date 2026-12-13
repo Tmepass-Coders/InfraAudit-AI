@@ -128,8 +128,8 @@ export default function HomePage() {
     } catch (e) {
       setErrorMsg(
         e instanceof Error
-          ? `Backend unreachable (${e.message}). Start FastAPI on port 8000.`
-          : "Backend unreachable"
+          ? e.message
+          : "Unable to load projects from the validation service."
       );
     }
   }, []);

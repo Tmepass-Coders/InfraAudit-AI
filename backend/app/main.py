@@ -12,8 +12,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 import pymupdf
 
-from .config import BASE_DIR, BOQ_AMOUNT_TOLERANCE_INR, EXPORT_DIR, RULES_PATH, UPLOAD_DIR, ensure_dirs
-from .db import get_conn, init_db, row_to_fact, row_to_finding, utc_now
+from .config import BASE_DIR, BOQ_AMOUNT_TOLERANCE_INR, DATA_DIR, EXPORT_DIR, UPLOAD_DIR, ensure_dirs
+from .db import (
+    ensure_local_document_file,
+    get_conn,
+    init_db,
+    insert_and_get_id,
+    row_to_fact,
+    row_to_finding,
+    save_document_blob,
+    utc_now,
+)
 from .models import (
     AuthResponse,
     BOQItemOut,
@@ -43,7 +52,8 @@ from .services.auth import (
 from .services.exporter import export_audit_pdf
 from .services.extractor import check_ollama_status, extract_facts_from_pdf
 from .services.normalizer import normalize_chainage, normalize_length_to_meters, normalize_structure_id, normalize_structure_type
-from .services.validator import run_validation
+from .services.synthetic_demo import generate_synthetic_fixtures
+from .services.validator import load_rules_manifest, run_validation
 
 
 @asynccontextmanager
@@ -63,6 +73,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -70,9 +81,7 @@ app.add_middleware(
 
 
 def _load_rules_manifest() -> dict:
-    if not RULES_PATH.exists():
-        return {"version": "unknown", "rules": []}
-    return json.loads(RULES_PATH.read_text(encoding="utf-8"))
+    return load_rules_manifest()
 
 
 def _insert_findings(conn, project_id: int, finding_drafts, now: str) -> None:
@@ -169,7 +178,8 @@ def register_officer(payload: OfficerRegisterRequest) -> AuthResponse:
         ).fetchone()
         if existing:
             raise HTTPException(status_code=409, detail="Officer ID already registered")
-        cur = conn.execute(
+        officer_pk = insert_and_get_id(
+            conn,
             """
             INSERT INTO officers (officer_id, full_name, designation, region, password_hash, is_active, created_at)
             VALUES (?, ?, ?, ?, ?, 1, ?)
@@ -183,7 +193,6 @@ def register_officer(payload: OfficerRegisterRequest) -> AuthResponse:
                 now,
             ),
         )
-        officer_pk = cur.lastrowid
         row = conn.execute("SELECT * FROM officers WHERE id = ?", (officer_pk,)).fetchone()
         token = create_session(conn, officer_pk)
         officer = OfficerOut(**row_to_officer(row))
@@ -211,11 +220,11 @@ def logout_officer(
 def create_project(payload: ProjectCreate, _: dict = Depends(require_officer)) -> ProjectOut:
     now = utc_now()
     with get_conn() as conn:
-        cur = conn.execute(
+        project_id = insert_and_get_id(
+            conn,
             "INSERT INTO projects (name, highway_code, description, created_at) VALUES (?, ?, ?, ?)",
             (payload.name, payload.highway_code, payload.description, now),
         )
-        project_id = cur.lastrowid
     return ProjectOut(
         id=project_id,
         name=payload.name,
@@ -234,8 +243,8 @@ def list_projects(_: dict = Depends(require_officer)) -> list[ProjectOut]:
         results: list[ProjectOut] = []
         for r in rows:
             doc_cnt = conn.execute(
-                "SELECT COUNT(*) FROM documents WHERE project_id = ?", (r["id"],)
-            ).fetchone()[0]
+                "SELECT COUNT(*) AS cnt FROM documents WHERE project_id = ?", (r["id"],)
+            ).fetchone()["cnt"]
             sev_rows = conn.execute(
                 "SELECT severity, COUNT(*) AS cnt FROM findings WHERE project_id = ? GROUP BY severity",
                 (r["id"],),
@@ -262,8 +271,8 @@ def get_project(project_id: int, _: dict = Depends(require_officer)) -> ProjectO
         if not r:
             raise HTTPException(status_code=404, detail="Project not found")
         doc_cnt = conn.execute(
-            "SELECT COUNT(*) FROM documents WHERE project_id = ?", (project_id,)
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS cnt FROM documents WHERE project_id = ?", (project_id,)
+        ).fetchone()["cnt"]
         sev_rows = conn.execute(
             "SELECT severity, COUNT(*) AS cnt FROM findings WHERE project_id = ? GROUP BY severity",
             (project_id,),
@@ -297,19 +306,20 @@ def upload_document(
     proj_dir = UPLOAD_DIR / f"project_{project_id}"
     proj_dir.mkdir(parents=True, exist_ok=True)
     stored_path = proj_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
-    with stored_path.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
+    file_bytes = file.file.read()
+    stored_path.write_bytes(file_bytes)
 
     now = utc_now()
     with get_conn() as conn:
-        cur = conn.execute(
+        doc_id = insert_and_get_id(
+            conn,
             """
             INSERT INTO documents (project_id, filename, stored_path, doc_type, revision, page_count, status, uploaded_at)
             VALUES (?, ?, ?, ?, ?, 0, 'uploaded', ?)
             """,
             (project_id, safe_name, str(stored_path), doc_type, revision, now),
         )
-        doc_id = cur.lastrowid
+        save_document_blob(conn, doc_id, file_bytes)
 
     return DocumentOut(
         id=doc_id,
@@ -352,9 +362,9 @@ def download_document(project_id: int, doc_id: int, _: dict = Depends(require_of
         row = conn.execute(
             "SELECT * FROM documents WHERE id = ? AND project_id = ?", (doc_id, project_id)
         ).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Document not found")
-    path = Path(row["stored_path"])
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+        path = ensure_local_document_file(conn, row)
     if not path.exists():
         raise HTTPException(status_code=404, detail="Stored file missing")
     media_type = "application/pdf" if path.suffix.lower() == ".pdf" else "application/octet-stream"
@@ -377,9 +387,9 @@ def preview_document_page(
         row = conn.execute(
             "SELECT * FROM documents WHERE id = ? AND project_id = ?", (doc_id, project_id)
         ).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Document not found")
-    path = Path(row["stored_path"])
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found")
+        path = ensure_local_document_file(conn, row)
     if not path.exists():
         raise HTTPException(status_code=404, detail="Stored PDF file is missing")
     if path.suffix.lower() != ".pdf":
@@ -428,7 +438,7 @@ def process_project(project_id: int, _: dict = Depends(require_officer)) -> dict
 
         now = utc_now()
         for d in docs:
-            file_path = Path(d["stored_path"])
+            file_path = ensure_local_document_file(conn, d)
             suffix = file_path.suffix.lower()
             doc_rev = d["revision"]
 
@@ -755,7 +765,8 @@ def delete_project(project_id: int, _: dict = Depends(require_officer)) -> dict:
 
 @app.post("/api/demo/load")
 def load_synthetic_demo(officer: dict = Depends(require_officer)) -> dict:
-    """Create and process a ready-to-inspect project from fixtures/synthetic/."""
+    """Create and process a ready-to-inspect project from fixtures/synthetic/ (generating on demand if needed)."""
+    ensure_dirs()
     fixture_dir = BASE_DIR / "fixtures" / "synthetic"
     specs = [
         ("dpr_report", "R1", fixture_dir / "synthetic_dpr_report.pdf"),
@@ -763,14 +774,19 @@ def load_synthetic_demo(officer: dict = Depends(require_officer)) -> dict:
         ("gad_drawing", None, fixture_dir / "synthetic_gad_drawing.pdf"),
         ("boq", "R1", fixture_dir / "synthetic_boq.xlsx"),
     ]
-    missing = [str(p) for _, _, p in specs if not p.exists()]
-    if missing:
-        raise HTTPException(status_code=404, detail=f"Synthetic fixtures missing: {missing}")
-
-    ensure_dirs()
+    if any(not p.exists() for _, _, p in specs):
+        fixture_dir = DATA_DIR / "synthetic_cache"
+        generate_synthetic_fixtures(fixture_dir)
+        specs = [
+            ("dpr_report", "R1", fixture_dir / "synthetic_dpr_report.pdf"),
+            ("technical_schedule", "R1", fixture_dir / "synthetic_technical_schedule.pdf"),
+            ("gad_drawing", None, fixture_dir / "synthetic_gad_drawing.pdf"),
+            ("boq", "R1", fixture_dir / "synthetic_boq.xlsx"),
+        ]
     now = utc_now()
     with get_conn() as conn:
-        cur = conn.execute(
+        project_id = insert_and_get_id(
+            conn,
             "INSERT INTO projects (name, highway_code, description, created_at) VALUES (?, ?, ?, ?)",
             (
                 "Synthetic Demo — NH-48 DPR Package",
@@ -779,20 +795,22 @@ def load_synthetic_demo(officer: dict = Depends(require_officer)) -> dict:
                 now,
             ),
         )
-        project_id = cur.lastrowid
         proj_dir = UPLOAD_DIR / f"project_{project_id}"
         proj_dir.mkdir(parents=True, exist_ok=True)
 
         for doc_type, rev, src_path in specs:
             dst_path = proj_dir / f"{uuid.uuid4().hex[:8]}_{src_path.name}"
-            shutil.copy2(src_path, dst_path)
-            conn.execute(
+            file_bytes = src_path.read_bytes()
+            dst_path.write_bytes(file_bytes)
+            doc_id = insert_and_get_id(
+                conn,
                 """
                 INSERT INTO documents (project_id, filename, stored_path, doc_type, revision, page_count, status, uploaded_at)
                 VALUES (?, ?, ?, ?, ?, 0, 'uploaded', ?)
                 """,
                 (project_id, src_path.name, str(dst_path), doc_type, rev, now),
             )
+            save_document_blob(conn, doc_id, file_bytes)
 
     summary = process_project(project_id, officer)
     return summary

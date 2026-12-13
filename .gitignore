@@ -30,3 +30,6 @@ samples/
 # Model weights & caches
 models/
 .ollama/
+.vercel/
+.vercel
+.env*

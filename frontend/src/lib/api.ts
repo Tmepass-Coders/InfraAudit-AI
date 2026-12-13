@@ -1,5 +1,9 @@
 export const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
+  process.env.NEXT_PUBLIC_API_BASE !== undefined
+    ? process.env.NEXT_PUBLIC_API_BASE
+    : process.env.NODE_ENV === "production"
+    ? ""
+    : "http://127.0.0.1:8000";
 
 const TOKEN_KEY = "infraaudit_token";
 const OFFICER_KEY = "infraaudit_officer";

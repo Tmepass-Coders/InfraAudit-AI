@@ -6,7 +6,7 @@ cd "$ROOT_DIR"
 
 echo "[1/4] Setting up Python virtual environment..."
 python3 -m venv .venv
-.venv/bin/pip install -r backend/requirements.txt
+.venv/bin/pip install -r backend/requirements-dev.txt
 
 echo "[2/4] Installing frontend dependencies..."
 (cd frontend && npm install)
